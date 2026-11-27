@@ -230,7 +230,7 @@ LINKEDIN_QUERIES = [
 # "Soft" words are ignored when the title also names an own-stack word (Python/AI/ML/data...):
 # "Junior Machine Learning Executive" still goes to the AI. "architect" = the word only (not "architecture").
 TITLE_EXCLUDE_SOFT = {"non_developer": ["executive", "operations", "process ", "management"]}
-TITLE_SOFT_SKIP = r"engineer|developer|programmer|scientist|data|sde"  # soft words never drop these titles
+TITLE_SOFT_SKIP = r"engineer|developer|programmer|scientist|\bdata\b|\bsde\b"  # soft words never drop these titles
 TITLE_ARCHITECT = r"(?<![a-z])architects?(?![a-z])"
 # "AI Engineer (3-5 yrs)": 2+ years in the title (1-year titles go to the AI: some welcome freshers).
 TITLE_YEARS = r"(\d+(?:\.\d+)?)\s*(?:\+\s*)?(?:(?:-|–|to)\s*\d+\s*)?(?:yrs|years|year|yr)\b"
@@ -245,6 +245,9 @@ TITLE_EXCLUDE = {
                    " iv ", "sde 2", "sde-2", "sde2", "sde 3", "sde-3", "sde3", "staff ai", "staff machine", "staff backend",
                    "staff python", "smts", "lmts", "pmts"],
     "internship": ["intern ", "internship", "apprentice"],
+    # Nov 27: "Associate Backend Developer (Work From Home) Part Time" (Internshala, board field "full time") was approved and applied to.
+    # Back-test: 173 part-time titles in history (92 live + 81 archived), 0 approved except that one.
+    "not_full_time": [" part time", " part-time", " parttime"],
     "off_stack": ["java ", "java/", "java-", ".net", "dotnet", "c#", "php", "laravel", "salesforce", "sap ", "servicenow",
                   "android", "ios ", "flutter", "angular", "vue", "frontend", "front end", "front-end", "ruby", "golang",
                   "mainframe", "cobol", "wordpress", "shopify"],
@@ -353,11 +356,21 @@ LIVE_POLLER = True
 # cloud's AI verdicts (telegram_bot.cloud_sync). True = the old always-on laptop readers.
 LIVE_AUTO = False
 MANUAL_LI_HOURS = 2  # a manual LinkedIn round reads this far back (the cloud covers everything before)
-LIVE_BOARDS = {"linkedin", "indeed", "internshala", "wellfound", "telegram", "careers"}
+# Nov 25 2026 (owner): freehire is switched off; every other board stays on. Add a name back to re-enable.
+LIVE_BOARDS = {"linkedin", "indeed", "internshala", "wellfound", "telegram", "careers", "naukri"}
+WANTED_SOURCES = {"LinkedIn", "Indeed", "Internshala", "Wellfound", "Telegram", "Careers", "Naukri"}
+# Nov 24 2026: free sources read while the app is open, even in manual mode (LIVE_AUTO False): Naukri through its own
+# JSON search (free_boards.naukri, no Apify credit) and freehire.me (company career sites + Hirist/Shine/Foundit...).
+# The cloud keeps Naukri on Apify for the hours the laptop is off.
+ALWAYS_BOARDS = ("naukri",)
 # Goal: every new job in front of you within 5-10 minutes (openings like IBM's close in ~30 min). LinkedIn runs
 # all the time (a full round of searches takes ~2-4 min); the others every few minutes. Telegram = one cheap
 # page per channel. Careers = the company pages (Greenhouse/Lever/Ashby/SmartRecruiters APIs, free).
-LIVE_EVERY_MIN = {"indeed": 10, "internshala": 10, "wellfound": 15, "telegram": 2, "careers": 10}
+LIVE_EVERY_MIN = {"indeed": 10, "internshala": 10, "wellfound": 15, "telegram": 2, "careers": 10, "naukri": 10, "freehire": 5}
+# Nov 25: all 37 Naukri terms every 5 min (~10 requests/min from the home address) made Naukri ask for a captcha (406) within hours. Now a
+# rotating slice per round (every term about every 50 min; the cloud's Apify Naukri covers in between) and 4 s between requests: < 1 request/min.
+NAUKRI_FREE_TERMS_PER_ROUND = 8
+NAUKRI_BLOCK_PAUSE_MIN = 30  # Naukri asked for a captcha (HTTP 406): leave it alone this long (doubles while it repeats, max 4 h)
 LIVE_CHECK_MIN = 2  # new jobs wait at most this long (or until 10 pile up) before the AI check runs
 # Boards that may use Apify credit ($5/month). Naukri has no free route that works without a browser
 # (the extension sweep is the free backup). Add "google", "internshala", ... here to turn them back on.

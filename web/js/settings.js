@@ -49,6 +49,8 @@
         ${field("skills", "Skills", tagBox("skills", list("skills")), "Empty = read from your resume.")}
         ${field("blocked_companies", "Blocked companies, one per line", `<textarea class="textarea" id="blocked_companies" rows="3" placeholder="Bajaj Finance">${esc((s.blocked_companies || []).join("\n"))}</textarea>`, "Their jobs never reach you and are never auto-applied.")}
         <div class="row"><button class="btn primary" id="savePrefs">Save search settings</button><a class="btn ghost" href="/onboarding">Upload a new resume…</a><span class="msg" id="prefsMsg"></span></div></div></section>
+      <section class="card sec" id="sec-resume"><div class="card-head"><div><h2>Tailored resume</h2><p class="sub">For every application, your resume is reordered for that job: headline, summary, skills, projects and bold phrases. Facts and bullet text never change (the master is <code>resume_master.json</code>).</p></div></div>
+        <label class="check"><input type="checkbox" id="tailor_on"><span>Upload a tailored resume when applying (Easy Apply and company sites). Off = always the same resume.</span></label><span class="msg" id="tailorMsg"></span></section>
       ${me.needs_consent ? `<section class="card sec"><div class="card-head"><h2>Updated terms</h2></div><p class="muted small">Please read the updated <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</p><div class="row" style="margin-top:12px"><button class="btn primary" id="acceptTerms">I agree</button></div></section>` : ""}
       <section class="card sec" id="sec-account"><div class="card-head"><h2>Account</h2></div>
         <div class="form"><p class="small muted" id="googleState">${u.google ? `Google sign-in is on (${esc(u.email)}).` : me.google_client_id ? "Link your Google account to sign in with it too." : "Google sign-in isn't set up on this server."}</p><div id="googleLink"></div>
@@ -57,6 +59,8 @@
       <section class="card sec" id="sec-data"><div class="card-head"><div><h2>Your data</h2><p class="sub">Download everything stored for your account, or delete it for good. See the <a href="/privacy" target="_blank">Privacy Policy</a>.</p></div></div><div class="row"><a class="btn" href="/api/account/export">${I("download")} Download my data (.zip)</a></div>
         ${u.owner ? "" : `<div class="row" style="margin-top:14px"><input class="input" id="deleteConfirm" placeholder="Type DELETE to confirm" style="max-width:240px"><button class="btn danger" id="deleteAccount">${I("trash")} Delete my account</button><span class="msg" id="deleteMsg"></span></div>`}</section></div></div>`;
     loadTelegram(); if (u.owner) loadInvites(); googleLink();
+    api("/api/resume/tailor", { quiet: true }).then((d) => { const c = $("#tailor_on", root); if (c) c.checked = !!d.on; }).catch(() => {});
+    $("#tailor_on", root)?.addEventListener("change", async (e) => { try { const d = await api("/api/resume/tailor", { json: { on: e.target.checked } }); toast(d.on ? "Tailored resumes on" : "Tailored resumes off", { kind: "good" }); } catch (err) { toast(err.message, { kind: "bad" }); e.target.checked = !e.target.checked; } });
   }
 
   function googleLink() {

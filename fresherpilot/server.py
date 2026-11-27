@@ -174,13 +174,32 @@ def _archive_old_jobs() -> dict[str, Any]:
         _PACK_MEMO.clear()
         _LIGHT.clear()
         print(f"[archive] moved {r['archived']} jobs older than {r['days']} days to {r.get('file')} ({r.get('mb_saved')} MB of text)", flush=True)
+    try:   # verdicts of jobs no longer in the live list follow them to cold storage (the file every AI batch rewrites stays small)
+        live_jobs = load_cache_shared().get("jobs") or []
+        v = llm_filter.prune({llm_filter.job_key(j) for j in _normalized_jobs({"jobs": live_jobs})})
+        if v.get("pruned"):
+            print(f"[archive] moved {v['pruned']} old AI verdicts to {v.get('file')} ({v['kept']} kept)", flush=True)
+            r["verdicts_pruned"] = v["pruned"]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[archive] verdict prune skipped: {exc}", flush=True)
     return r
 
 
 def _archive_loop() -> None:
+    from fresherpilot.core import power
+
     time.sleep(90)  # let the first page load and the readers settle
     while True:
+        power.wait_on()
         _archive_old_jobs()
+        try:   # logs / evidence folders older than 14 days, oversized logs trimmed (they grew without limit)
+            from fresherpilot.core import retention
+
+            r = retention.run()
+            if any(r.values()):
+                print(f"[retention] {r}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[retention] skipped: {exc}", flush=True)
         time.sleep(6 * 3600)
 
 
@@ -230,7 +249,9 @@ _contacts_thread: threading.Thread | None = None
 def _prefetch_contacts(jobs: list[dict[str, Any]]) -> None:
     """Look up people to contact in its own thread, so it never blocks fetching or the AI check."""
     global _contacts_thread
-    if _contacts_thread and _contacts_thread.is_alive():
+    from fresherpilot.core import power
+
+    if not power.is_on() or (_contacts_thread and _contacts_thread.is_alive()):
         return
     _contacts_thread = users.thread(contacts.prefetch, jobs)
 
@@ -340,10 +361,13 @@ def _run_checker() -> None:
         if reopened:
             _RATED.pop(users.current() or "", None)  # their verdicts were removed: look at every job again
             print(f"[ai check] {reopened} job(s) rejected for free under an older rule are re-opened for the AI", flush=True)
+        from fresherpilot.core import power
+
         while True:
-            while autoapply.STATE.get("running"):  # auto-apply gets the AI quota first
-                _T()["check"].update(stage="paused_for_autoapply")
-                time.sleep(5)
+            if not power.is_on():   # paused: the check ends; the AI consumer starts it again when the system is on
+                break
+            # (Nov 24: this used to WAIT while auto-apply ran. Live apply starts batches back to back, so new jobs were not rated and no
+            # alert went out for as long as applying went on. Finding and alerting jobs comes first; both share the key pool instead.)
             unchecked = [j for j in _unrated_jobs() if llm_filter.job_key(j) not in errors]
             if not unchecked:
                 break
@@ -388,6 +412,10 @@ def _run_checker() -> None:
 
 
 def _start_fetch() -> bool:
+    from fresherpilot.core import power
+
+    if not power.is_on():
+        return False
     with _task_lock:
         if _T()["fetch"]["running"]:
             return False
@@ -412,6 +440,10 @@ def _setup_missing() -> str | None:
 
 
 def _start_checker() -> bool:
+    from fresherpilot.core import power
+
+    if not power.is_on():
+        return False
     missing = _setup_missing()
     if missing:
         _T()["check"].update(error=missing)
@@ -426,7 +458,7 @@ def _start_checker() -> bool:
 
 # Which copy of a duplicated job is shown: the company's own page first, then the bigger boards.
 _SOURCE_RANK = {"Careers": 0, "LinkedIn": 1, "Naukri": 2, "Wellfound": 3, "Indeed": 4, "Internshala": 5,
-                "Cutshort": 6, "Telegram": 7}
+                "Cutshort": 6, "Telegram": 7, "Freehire": 8}
 
 
 def _collapse_duplicates(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1149,12 +1181,127 @@ def status() -> dict:
     return _status()
 
 
+def _system() -> dict:
+    """What the laptop system is doing, with EVIDENCE: each part reports its state and when it last worked. Nothing is shown green by default
+    (Nov 24 audit: "All running" was the text shown whenever nothing was busy)."""
+    from fresherpilot.apply import autoapply
+    from fresherpilot.core import power
+    from fresherpilot.outreach import telegram_bot
+
+    now = time.time()
+    pw = power.status()
+    aa = autoapply.STATE
+    poll = aa.get("poll_seen") or 0
+    sync = getattr(telegram_bot, "SYNC_STATE", {}) or {}
+    chk = _T()["check"]
+    site = __import__("fresherpilot.apply.site_apply", fromlist=["status"]).status()
+
+    def part(name: str, state: str, detail: str, last_ok: float | None = None) -> dict:
+        return {"name": name, "state": state, "detail": detail, "last_ok": last_ok}
+
+    if not pw["on"]:
+        parts = [part("system", "paused", "Paused: nothing is read, checked or applied until you turn it on", pw["since"])]
+    else:
+        last = sync.get("last_ok") or 0
+        cloud = part("cloud", "ok" if last and now - last < 360 else "late" if last and now - last < 900 else "down" if last else "unknown",
+                     (f"jobs from the cloud synced {int((now - last) // 60)} min ago" if last else "no cloud sync yet since the app started")
+                     + (f" · last error: {str(sync.get('last_error'))[:80]}" if sync.get("last_error") and now - (sync.get("last_error_at") or 0) < 900 else ""), last or None)
+        ai = part("ai", "busy" if chk.get("running") else "late" if now < chk.get("paused_until", 0) else "bad" if chk.get("error") else "ok",
+                  "rating new jobs" if chk.get("running") else f"AI limit reached, resumes {time.strftime('%H:%M', time.localtime(chk.get('paused_until', 0)))}"
+                  if now < chk.get("paused_until", 0) else str(chk.get("error") or "nothing waiting")[:120], chk.get("finished_at"))
+        ext = part("extension", "ok" if poll and now - poll < 90 else "down", "Chrome extension connected" if poll and now - poll < 90
+                   else "Chrome / the extension is not answering (open Chrome with the FresherPilot extension)", poll or None)
+        applying = part("apply", "busy" if aa.get("running") or site.get("running") else "ok",
+                        "applying now" if aa.get("running") or site.get("running") else "idle (applies when new approved jobs arrive)" if autoapply.load_prefs().get("live_easy") else "automatic applying is off")
+        stall = live_poller.stalled_boards()
+        fo = live_poller.LAST_FAILOVER
+        readers = part("readers", "late" if stall else "ok",
+                       ("The cloud has brought no " + " or ".join(stall) + f" job for {int(live_poller.STALL_AFTER_S // 3600)}+ h"
+                        + (": the laptop reads every board itself while the app is open" if fo.get("why") else ": the laptop takes over within 3 min"))
+                       if stall else "every board arrives from the cloud")
+        parts = [cloud, ai, ext, applying, readers, _coverage()]
+    return {"power": pw, "parts": parts, "at": now}
+
+
+_COVER_MEMO: dict[str, Any] = {"at": 0.0, "val": None}
+
+
+def _coverage() -> dict:
+    """Is every board still bringing its usual number of jobs? (Nov 24: Naukri fell from ~390 to ~40 a day when the Apify credit ran low
+    and nothing said so; a job the owner applied to by hand was never fetched.) Per source: new jobs in the last 24 h vs the daily average
+    of the 48 h before. A source at < 40% of its usual (usual >= 25/day) is flagged. Computed at most every 10 min."""
+    now = time.time()
+    if _COVER_MEMO["val"] and now - _COVER_MEMO["at"] < 600:
+        return _COVER_MEMO["val"]
+    from collections import Counter
+
+    recent, before = Counter(), Counter()
+    for j in (load_cache_shared() or {}).get("jobs") or []:
+        try:
+            t = datetime.fromisoformat(str(j.get("first_seen") or "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        age = now - t
+        if age < 86400:
+            recent[j.get("source") or "Other"] += 1
+        elif age < 3 * 86400:
+            before[j.get("source") or "Other"] += 1
+    low = []
+    for src, n2 in before.items():
+        if src not in cfg.WANTED_SOURCES:  # boards switched off on purpose are not "late"
+            continue
+        usual = n2 / 2
+        if usual >= 25 and recent.get(src, 0) < 0.4 * usual:
+            low.append(f"{src}: {recent.get(src, 0)} new jobs in 24 h (usually ~{int(usual)})")
+    hint = " · Naukri runs on Apify: check the credit (console.apify.com/billing)" if any(x.startswith("Naukri") for x in low) else ""
+    val = {"name": "coverage", "state": "late" if low else "ok",
+           "detail": ("Fewer jobs than usual: " + "; ".join(low) + hint) if low else "every board brings its usual number of jobs", "last_ok": None if low else now}
+    _COVER_MEMO.update(at=now, val=val)
+    return val
+
+
+@app.get("/api/system")
+def system() -> dict:
+    return _system()
+
+
+@app.get("/api/live")
+def live() -> dict:
+    """Everything the page polls, in ONE request (was three: status, pipeline, auto-apply, plus today every 6 s)."""
+    from fresherpilot.apply import autoapply
+
+    return {"status": _status(), "pipeline": pipeline(), "apply": autoapply.status(), "system": _system()}
+
+
+@app.get("/api/power")
+def power_get() -> dict:
+    from fresherpilot.core import power
+
+    return power.status()
+
+
+@app.post("/api/power")
+def power_set(body: dict) -> dict:
+    """The ON / PAUSE switch of the whole laptop system (top bar). Paused = no reading, no AI check, no applying; the page stays up so
+    it can be turned on again. Chrome is never closed."""
+    from fresherpilot.core import power
+
+    st = power.set_on(bool(body.get("on")), "turned on by you" if body.get("on") else "paused by you")
+    if st["on"]:   # pick up where it stopped: the AI check starts at once if jobs are waiting
+        users.thread(_start_checker)
+    return st
+
+
 @app.post("/api/fetch", status_code=202)
 def fetch_jobs(hours: str = "latest") -> dict:
     """hours = latest (since the last read) | 1 | 3 | 24 | all (CATCHUP_DAYS back): how far back to read. Jobs already
     fetched are never fetched again.
     Fetch everywhere now: the live boards (LinkedIn round, Indeed, Internshala, Wellfound) start at
     once and save jobs as they find them; the regular fetch covers Naukri, career pages and Telegram."""
+    from fresherpilot.core import power
+
+    if not power.is_on():
+        raise HTTPException(409, "The system is paused: turn it on first (the switch in the top bar)")
     live_poller.ensure_running(_start_checker, _start_fetch)
     if not cfg.LIVE_AUTO:  # manual mode: first what the cloud found, then every board once
         from fresherpilot.outreach import telegram_bot
@@ -1197,6 +1344,8 @@ def pro_ingest(body: dict) -> dict:
     a live read, then AI-checked and alerted at once (openings like IBM's close within minutes)."""
     from fresherpilot.jobs import apify_jobs, pro_channel
 
+    if "telegram" not in cfg.LIVE_BOARDS:  # Telegram switched off (Nov 25, owner)
+        return {"added": 0, "duplicates": 0, "other_city": 0, "off": True}
     messages = [m for m in (body.get("messages") or [])[:80] if isinstance(m, dict)]
     jobs = pro_channel.to_jobs(messages)
     result = apify_jobs.merge_external(jobs, "live") if jobs else {"added": 0, "duplicates": 0, "other_city": 0}
@@ -1286,12 +1435,111 @@ def put_profile(body: dict) -> dict:
     return {"profile": profile, "missing": applicant.missing_fields(profile)}
 
 
+def _tailored_for(uid: str, fresh: bool = False) -> dict[str, Any]:
+    """Tailored resume of one job (fresherpilot/apply/tailor.py). Raises when the job / AI / render fails."""
+    from fresherpilot.apply import tailor
+
+    job = next(iter(_jobs_by_uids({uid})), None)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return tailor.tailor(job, uid, fresh=fresh)
+
+
 @app.get("/api/resume")
-def get_resume() -> FileResponse:
+def get_resume(uid: str = "") -> FileResponse:
+    """The resume to upload. With a job uid and the tailored-resume switch on: that job's tailored resume
+    (same file name), else / on any failure the master resume."""
     path = applicant.resume_path()
     if not path.exists():
         raise HTTPException(status_code=404, detail="Resume file not found")
+    if uid:
+        from fresherpilot.apply import tailor
+
+        if tailor.is_on():
+            try:
+                return FileResponse(_tailored_for(uid)["pdf"], media_type="application/pdf", filename=path.name,
+                                    headers={"X-FP-Tailored": "1", "Access-Control-Expose-Headers": "X-FP-Tailored"})
+            except Exception as exc:  # noqa: BLE001 - the master resume is always a safe fallback
+                print(f"[tailor] {uid}: {exc}; uploading the master resume")
     return FileResponse(path, media_type="application/pdf", filename=path.name)
+
+
+@app.get("/api/cover_letter")
+def get_cover_letter(uid: str) -> FileResponse:
+    """The job's cover letter (built from its tailored resume facts), for boards that require one. Only with the tailored switch on."""
+    from fresherpilot.apply import tailor
+
+    if not tailor.is_on():
+        raise HTTPException(status_code=404, detail="Tailored documents are off (Settings > Tailored resume)")
+    job = next(iter(_jobs_by_uids({uid})), None)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        r = tailor.cover_letter(job, uid)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Could not build the cover letter: {exc}")
+    return FileResponse(r["pdf"], media_type="application/pdf", filename=r["file_name"],
+                        headers={"X-FP-Tailored": "1", "Access-Control-Expose-Headers": "X-FP-Tailored"})
+
+
+@app.get("/api/resume/tailored")
+def get_tailored_resume(uid: str, fresh: bool = False, info: bool = False) -> Any:
+    """Preview: the tailored PDF (inline), or with info=true what was chosen (role, terms, summary, matched / missing)."""
+    r = _tailored_for(uid, fresh)
+    if info:
+        return r["info"]
+    return FileResponse(r["pdf"], media_type="application/pdf", headers={"Content-Disposition": "inline"})
+
+
+@app.post("/api/resume/build")
+def build_resume(body: dict) -> dict[str, Any]:
+    """Build a resume from content parameters (fresherpilot/apply/resume_builder.py docstring lists them; all optional,
+    missing = your default resume). The layout is fixed; guard rails refuse invented facts. With "uid" (a job) and no
+    content: the AI tailors it for that job. Returns where the PDF was saved + what was changed / refused."""
+    from fresherpilot.apply import resume_builder
+
+    content = {k: v for k, v in body.items() if k not in ("company", "job_title", "uid", "fresh")}
+    if body.get("uid") and not content:
+        r = _tailored_for(str(body["uid"]), bool(body.get("fresh")))
+        return {"path": str(r["pdf"]), "url": "/api/resume/file?name=" + Path(r["pdf"]).name, **r["info"]}
+    try:
+        info = resume_builder.build(body)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"Could not build the resume: {exc}")
+    return {"path": info["path"], "url": "/api/resume/file?name=" + Path(info["path"]).name, "pages": info["pages"],
+            "warnings": info["warnings"], "role": info["data"]["role"], "terms": info["data"]["terms"]}
+
+
+@app.get("/api/resume/file")
+def resume_file(name: str) -> FileResponse:
+    """A built resume (users/<id>/resumes/<name>), shown inline."""
+    folder = users.path("resumes").resolve()
+    path = (folder / name).resolve()
+    if path.parent != folder or path.suffix.lower() != ".pdf" or not path.exists():
+        raise HTTPException(status_code=404, detail="No such resume")
+    return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": "inline"})
+
+
+@app.get("/api/me")
+def get_me() -> dict[str, Any]:
+    """The central file with everything about you (users/<id>/me.json)."""
+    from fresherpilot.apply import me as me_file
+
+    return me_file.load() if me_file.exists() else {}
+
+
+@app.get("/api/resume/tailor")
+def get_tailor_switch() -> dict[str, Any]:
+    from fresherpilot.apply import tailor
+
+    return {"on": tailor.is_on(), "master": tailor.master_path().exists()}
+
+
+@app.post("/api/resume/tailor")
+def set_tailor_switch(body: dict) -> dict[str, Any]:
+    from fresherpilot.apply import tailor
+
+    return {"on": tailor.set_on(bool(body.get("on")))}
 
 
 class AutofillRequest(BaseModel):
@@ -1486,6 +1734,17 @@ def autoapply_preview() -> dict:
     return autoapply.preview_cached()
 
 
+class LiveSwitch(BaseModel):
+    on: bool
+
+
+@app.post("/api/autoapply/live")
+def autoapply_live(body: LiveSwitch) -> dict:
+    from fresherpilot.apply import autoapply
+
+    return autoapply.set_live(body.on)
+
+
 @app.get("/api/autoapply")
 def autoapply_status() -> dict:
     from fresherpilot.apply import autoapply
@@ -1497,9 +1756,11 @@ _REASONS = {
     "closed_posting": "The job is closed or removed", "already_applied": "Already applied", "limit_reached": "Daily limit reached on the board",
     "captcha": "A bot check needs you", "otp_needed": "A verification code is needed", "auth_required": "Sign-in / account needed",
     "needs_human": "A question or file only you can answer", "validation_loop": "The form kept rejecting the answers",
-    "too_many_steps": "The form was longer than expected", "stuck_timeout": "The page got stuck", "page_error": "The page or tab crashed",
+    "too_many_steps": "The form was longer than expected", "stuck_timeout": "The page got stuck", "page_error": "The page crashed or kept reloading", "browser_closed": "Chrome had no window open or the tab was closed",
     "button_not_found": "No Next / Submit button found", "wrong_page": "Landed on the wrong page", "not_eligible": "Not eligible (location / rules)",
-    "user_skipped": "You skipped it", "handed_off": "Handed to the company-site runner", "other": "Needs a look",
+    "user_skipped": "You skipped it", "handed_off": "Handed to the company-site runner",
+    "unverified": "Not confirmed by the board (not marked applied; checked again later)", "rejected_incomplete": "The board refused it as incomplete",
+    "external_redirect": "It is a company-site job (sent to the company's website)",
 }
 
 
@@ -1515,30 +1776,151 @@ def _failure_rows(limit: int = 40) -> list[dict]:
             m = json.loads((p / "meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        m["reason"] = _REASONS.get(m.get("code"), m.get("detail", "")[:80])
+        m["reason"] = _REASONS.get(m.get("code")) or str(m.get("detail") or "")[:140] or "Unknown reason (see the log)"
         m["id"] = p.name
         m["has_shot"] = (p / "page.png").exists()
         rows.append(m)
     return rows
 
 
+WINDOW_MIN = 20   # minutes a needs-you runner window can still be open (it is kept 15)
+NEEDS_MAX_AGE_H = 24   # the window a needs-you run leaves open closes after ~15 min: an older item has nothing waiting behind it (Retry or Dismiss)
+
+
+def _resolved_after() -> dict[str, str]:
+    """uid -> ISO time of the last event that settles a job (applied / skipped / emailed by anyone: the extension, you, the Playwright runner,
+    the Telegram button), read from the apply log, plus applications you marked applied. Used to hide "needs you" rows that are done."""
+    out: dict[str, str] = {}
+    try:
+        from fresherpilot.apply import applicant, autoapply
+
+        lines = Path(autoapply._log_path()).read_text(encoding="utf-8").splitlines()[-3000:]
+        for ln in lines:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            # the runner records its own "needs you" / "bot check" outcomes as `skipped` lines: those OPEN an item, they do not settle it
+            if e.get("uid") and e.get("event") in ("applied", "emailed") and not re.match(r"\s*needs you", str(e.get("detail") or ""), re.I):
+                out[e["uid"]] = max(out.get(e["uid"], ""), str(e.get("at") or ""))
+        for uid, a in (applicant.applications() or {}).items():
+            if (a or {}).get("status") in ("applied", "interview", "offer", "rejected"):
+                out[uid] = "9999"   # applied by any route: nothing is waiting any more
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _dismissed() -> dict[str, str]:
+    """uid -> when you dismissed it (UTC ISO). A newer attempt of the same job is shown again."""
+    try:
+        d = json.loads(Path(users.path("needs_dismissed.json")).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {u: "9999" for u in d}
+    except (OSError, ValueError):
+        return {}
+
+
+def _utc(naive_local_iso: str) -> str:
+    """failures/meta.json stores local naive time; the apply log stores UTC: compare in UTC."""
+    from datetime import datetime, timezone
+
+    try:
+        return datetime.fromisoformat(naive_local_iso).astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return ""
+
+
+def _latest_per_job(rows: list[dict]) -> list[dict]:
+    """Newest attempt per job only (rows come newest first). Earlier attempts of the same job are history, not open items."""
+    seen: set[str] = set()
+    out = []
+    for r in rows:
+        u = r.get("uid") or r.get("id")
+        if u in seen:
+            continue
+        seen.add(u)
+        out.append(r)
+    return out
+
+
+def _job_label(uid: str, row: dict) -> tuple[str, str]:
+    """Readable title / company for a row (older rows only stored the uid)."""
+    t, c = row.get("title"), row.get("company")
+    if not t:
+        try:
+            from fresherpilot.apply import autoapply
+
+            known = autoapply.STATE["titles"].get(uid) or {}
+            t, c = known.get("title"), c or known.get("company")
+        except Exception:  # noqa: BLE001
+            pass
+    if not t:
+        try:
+            j = (_jobs_by_uids({uid}) or [None])[0]
+            if j:
+                t, c = j.get("title"), c or j.get("employer") or j.get("company")
+        except Exception:  # noqa: BLE001
+            pass
+    return (t or (uid or "").split(":")[-1][:60]), (c or "")
+
+
 @app.get("/api/today")
 def today() -> dict:
-    """One call for the Today screen: what needs the owner, what is running, what failed (with reasons), health."""
+    """One call for the Today screen: what needs the owner, what is running, what failed (with reasons), health.
+    An item is open only while it is the job's LATEST attempt and nothing settled it since (applied / skipped / marked applied / dismissed)."""
+    from datetime import datetime, timedelta
+
     from fresherpilot.apply import autoapply, failures
 
     st = autoapply.status()
     site = st.get("site") or {}
-    rows = _failure_rows()
+    rows = _latest_per_job(_failure_rows())
+    settled, dismissed = _resolved_after(), _dismissed()
+    busy = {(site.get("current") or {}).get("uid")} | {q.get("uid") for q in site.get("queue") or []}
+    cutoff = (datetime.now() - timedelta(hours=NEEDS_MAX_AGE_H)).isoformat(timespec="seconds")
+
+    def open_item(r: dict) -> bool:
+        u = r.get("uid") or ""
+        at = str(r.get("at") or "")
+        if not u or u.startswith("test:") or u in busy or at < cutoff:
+            return False
+        at_utc = _utc(at)
+        if dismissed.get(u, "") >= at_utc and u in dismissed:
+            return False
+        done_at = settled.get(u, "")
+        return not (done_at and done_at >= at_utc)   # settled AFTER this attempt (or marked applied: "9999")
+
     needs = [{"uid": p.get("uid"), "title": p.get("title"), "company": p.get("company"), "why": p.get("reason") or p.get("why") or "Waiting for you",
               "kind": "board"} for p in (st.get("parked") or [])]
     seen_uid = {n["uid"] for n in needs}
+    def waiting_now(r: dict) -> bool:
+        """Needs-you means a runner window is OPEN and waiting for you. The runner keeps it ~15 min (then closes it), and ends it as soon as you
+        close it, so a row stops being "waiting" when its window is gone (meta `ended`) or after WINDOW_MIN minutes if no end was recorded."""
+        if r.get("status") not in ("needs_you", "blocked") or r.get("ended"):
+            return False
+        try:
+            from datetime import datetime as _dt
+
+            return (_dt.now() - _dt.fromisoformat(str(r.get("at")))).total_seconds() < WINDOW_MIN * 60
+        except ValueError:
+            return False
+
     for r in rows:
-        if r.get("status") in ("needs_you", "blocked") and r.get("uid") not in seen_uid and r.get("code") not in failures.TERMINAL:
-            needs.append({"uid": r.get("uid"), "title": (r.get("uid") or "").split(":")[-1][:60], "company": "", "why": r["reason"], "detail": r.get("detail", "")[:160],
-                          "kind": "site", "url": r.get("url")})
+        if waiting_now(r) and r.get("uid") not in seen_uid and r.get("code") not in failures.TERMINAL and open_item(r):
+            t, c = _job_label(r["uid"], r)
+            needs.append({"uid": r.get("uid"), "title": t, "company": c, "why": r["reason"], "detail": r.get("detail", "")[:160],
+                          "kind": "site", "url": r.get("url"), "at": r.get("at")})
             seen_uid.add(r.get("uid"))
-    failed = [r for r in rows if r.get("status") not in ("needs_you", "blocked") and r.get("code") not in failures.TERMINAL][:15]
+    failed = []
+    for r in rows:
+        if r.get("uid") in seen_uid or r.get("code") in failures.TERMINAL or not open_item(r):
+            continue
+        if re.search(r"^DRY RUN", str(r.get("detail") or "")):   # a deliberate stop before Submit is a result, not a failure
+            continue
+        r = {**r}
+        r["title"], r["company"] = _job_label(r["uid"], r)
+        failed.append(r)
+    failed = failed[:15]
     ext_s = st.get("ext_seen_s")
     return {
         "needs_you": needs,
@@ -1547,6 +1929,21 @@ def today() -> dict:
         "health": {"extension_silent_s": ext_s, "extension_ok": ext_s is None or ext_s < 600, "autoapply_running": bool(st.get("running"))},
         "counts": {"applied": st.get("applied", 0), "failed": st.get("failed", 0), "site_applied": site.get("applied", 0)},
     }
+
+
+class DismissRequest(BaseModel):
+    uid: str
+
+
+@app.post("/api/failures/dismiss")
+def failure_dismiss(body: DismissRequest) -> dict:
+    """"Done / not needed" on a Needs-you or Failed row: it stays out of the list (a NEW attempt of the same job brings it back)."""
+    from datetime import datetime, timezone
+
+    d = _dismissed()
+    d[body.uid] = datetime.now(timezone.utc).isoformat()
+    users.write_atomic(Path(users.path("needs_dismissed.json")), json.dumps(d))
+    return {"ok": True}
 
 
 class RetryRequest(BaseModel):
@@ -1619,6 +2016,30 @@ def autoapply_pending(wait: float = 0) -> dict:
         _time.sleep(0.25)
 
 
+@app.post("/api/autoapply/vision")
+def autoapply_vision(body: dict) -> dict:
+    """EYES: a marked screenshot of a stuck application -> ONE checked action on a box (fresherpilot/apply/eyes.py)."""
+    from fresherpilot.apply import autoapply, eyes
+
+    try:
+        out = eyes.decide(body)
+    except Exception as exc:  # noqa: BLE001
+        out = {"action": "none", "why": f"vision error: {str(exc)[:120]}"}
+    try:   # same step log as decide(), so the audit sees what the eyes did
+        job = body.get("job") or {}
+        with users.path("autoapply_steps.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "uid": job.get("uid"), "url": str((body.get("page") or {}).get("url") or "")[:200],
+                                "action": "vision:" + str(out.get("action")), "key": str(out.get("box") or ""),
+                                "reason": f"{out.get('why', '')} | {out.get('question', '')} | {out.get('model', '')}"[:200],
+                                "items": len(body.get("marks") or []), "s": out.get("s", 0), "why_stuck": str(body.get("why") or "")[:160]}, ensure_ascii=False) + "\n")
+        with autoapply._lock:
+            autoapply.STATE.setdefault("steps", []).append({"at": datetime.now(timezone.utc).isoformat(), "uid": job.get("uid"), "who": "browser",
+                                                            "text": f"Looked at the page: {out.get('action')} {out.get('why', '')}"[:140]})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 @app.post("/api/autoapply/decide")
 def autoapply_decide(body: dict) -> dict:
     from fresherpilot.apply import autoapply
@@ -1627,6 +2048,15 @@ def autoapply_decide(body: dict) -> dict:
         return autoapply.decide(body)
     except llm_filter.DailyLimitReached as exc:
         return {"action": "needs_user", "key": "", "reason": f"AI quota used up for today: {exc}"}
+    except Exception as exc:  # noqa: BLE001 - a bug on one page must not fail the job with a bare "app error 500" and no trace (Nov 23: Indeed, PRISMA GARMENTS)
+        import traceback
+
+        try:
+            with open(ROOT / "logs" / "decide_errors.log", "a", encoding="utf-8") as fh:
+                fh.write(f"--- {datetime.now().isoformat(timespec='seconds')} {str((body.get('job') or {}).get('uid'))} {str(body.get('snapshot', {}).get('url') if isinstance(body.get('snapshot'), dict) else '')[:120]}\n{traceback.format_exc()}\n")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"action": "skip", "key": "", "reason": f"internal error while reading this page ({type(exc).__name__}: {str(exc)[:80]}); see logs/decide_errors.log"}
 
 
 class AutoApplyEvent(BaseModel):
@@ -1786,9 +2216,14 @@ def _ai_consumer() -> None:
     """The AI check as its own worker (a queue consumer): whenever jobs are waiting and it is idle, it starts. Before,
     the check started only after a fetch finished or when the page asked for the job list, so a fetch could sit with
     unrated jobs for minutes and each stage waited for the others."""
+    from fresherpilot.core import power
+
     ticks = 0
     while True:
         ticks += 1
+        if not power.is_on():
+            power.wait_on(60)
+            continue
         try:
             chk = _T()["check"]
             if not chk["running"] and time.time() >= chk.get("paused_until", 0) and (_unchecked_count() > 0 or ticks % 30 == 0):
@@ -1873,10 +2308,17 @@ def _autostart() -> None:
             print("Open http://localhost:8000 once to start the job readers.")
             return
         users.set_current(uid)
+        from fresherpilot.core import power
+        from fresherpilot.apply import autoapply as _aa
+
+        power.on_change(lambda on: None if on else _aa.pause_runs())   # pausing ends a running auto-apply batch (Chrome stays open)
+        if not power.is_on():
+            print("[power] the system was left PAUSED: turn it on from the page (top bar) to read, check and apply", flush=True)
         live_poller.ensure_running(_start_checker, _start_fetch)
         _start_checker()
         users.thread(_ai_consumer)  # independent AI stage (see _ai_consumer)
         users.thread(_archive_loop)  # old jobs -> users/<id>/archive (cold storage), every 6 h
+        users.thread(__import__("fresherpilot.apply.autoapply", fromlist=["x"]).live_loop)  # new Easy Apply jobs -> applied at once
         users.thread(lambda: _warm_jobs())  # warm the packed job list so the first page load is not a 9 s wait
         users.thread(lambda: (time.sleep(25), __import__('fresherpilot.apply.autoapply', fromlist=['x']).preview_cached()))  # and the Auto-apply job list
         from fresherpilot.apply import site_apply

@@ -70,6 +70,9 @@ def otp_wait(req: str, job_id: int, minutes: float = 10) -> str | None:
     return None
 
 
+hard = False   # set by the engine while a page is stuck: the stronger (slower) model is then used first
+
+
 def ai(system: str, user: str, schema: dict) -> list | None:
     d = _call("POST", "/api/apply/ai", tries=1, timeout=25, json={"system": system, "user": user, "schema": schema, "effort": "low"})
     return d.get("r")

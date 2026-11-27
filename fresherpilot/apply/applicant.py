@@ -65,6 +65,17 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_profile() -> dict[str, Any]:
+    from fresherpilot.apply import me as me_file
+
+    if me_file.exists():   # me.json = the one file with everything; applicant_profile.json is only its mirror
+        try:
+            profile = _merge(DEFAULT_PROFILE, me_file.profile_part())
+            for key in ("disability", "veteran", "hispanic_latino", "race_ethnicity"):
+                if not str(profile["diversity"].get(key) or "").strip():
+                    profile["diversity"][key] = DEFAULT_PROFILE["diversity"][key]
+            return profile
+        except (OSError, ValueError, KeyError):
+            pass
     saved: dict[str, Any] = {}
     if _upath("applicant_profile.json").exists():
         try:
@@ -81,7 +92,12 @@ def load_profile() -> dict[str, Any]:
 
 
 def save_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    from fresherpilot.apply import me as me_file
+
     merged = _merge(DEFAULT_PROFILE, profile)
+    if me_file.exists():   # save into the central file (it rewrites the applicant_profile.json mirror too)
+        me_file.update_profile(merged)
+        return load_profile()
     with _lock:
         _upath("applicant_profile.json").write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
     return merged
@@ -120,59 +136,11 @@ def _norm(text: str) -> str:
 
 
 def match_option(value: str, options: list[str]) -> str:
-    """The option that best matches value, or "" when nothing matches well enough."""
-    if not value or not options:
-        return ""
-    v = _norm(value)
-    norm = {o: _norm(o) for o in options if str(o).strip()}
-    for o, n in norm.items():
-        if n == v:
-            return o
-    # yes/no style answers
-    if v in {"yes", "true", "y"}:
-        for o, n in norm.items():
-            if n.startswith("yes") or n in {"y", "true"}:
-                return o
-    if v in {"no", "false", "n"}:
-        for o, n in norm.items():
-            if n.startswith("no") or n in {"n", "false"}:
-                return o
-    # Numbers against range options ("0" -> "0-1 years" / "Fresher" / "Less than 1 year").
-    num = re.fullmatch(r"\d+(?:\.\d+)?", v)
-    if num:
-        x = float(v)
-        for o, n in norm.items():
-            r = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)", n)
-            if r and float(r.group(1)) <= x <= float(r.group(2)):
-                return o
-            if re.search(r"(less than|under|below|<)\s*(\d+)", n) and x < float(re.search(r"(\d+)", n).group(1)):
-                return o
-            m_plus = re.search(r"(\d+(?:\.\d+)?)\s*\+|(\d+(?:\.\d+)?)\s*(?:or more|and above)", n)
-            if m_plus and x >= float(m_plus.group(1) or m_plus.group(2)):
-                return o
-            if x == 0 and re.search(r"\bfresher\b|\bno experience\b|^0$|\bnone\b", n):
-                return o
-    def within(a: str, b: str) -> bool:  # a appears in b as whole words ("male" is not inside "female")
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", b))
+    """The option that means value, or "" (ONE strict matcher for the whole system: github_reader/applybot/choose.match_option).
+    No fuzzy ratio, no 'closest row', no first-row fallback: a near miss (India -> Indiana, Male -> Female) is worse than an empty field."""
+    from github_reader.applybot.choose import match_option as _strict
 
-    for o, n in norm.items():
-        if v and min(len(v), len(n)) >= 2 and (within(v, n) or within(n, v)):
-            return o
-    def _too_loose(o: str) -> bool:
-        """A one-word answer must not become a long option that merely resembles it (Nov 18, Micron: "India" -> "British Indian Ocean
-        Territory" when the real "India" was beyond the part of a long list we could read). Better empty than wrong."""
-        ow = _norm(o).split()
-        return len(v.split()) == 1 and len(ow) >= 3 and v not in ow
-
-    alias = alias_match(value, options)  # same meaning, different wording (India = IN = +91, Karnataka = KA, B.E. = Bachelor's...)
-    if alias and not _too_loose(alias):
-        return alias
-    best = difflib.get_close_matches(v, list(norm.values()), n=1, cutoff=0.72)
-    if best:
-        o = next(o for o, n in norm.items() if n == best[0])
-        if not _too_loose(o):
-            return o
-    return ""
+    return _strict(value, options)
 
 
 def _limits(field: dict[str, Any]) -> tuple[int | None, int | None]:
@@ -240,7 +208,7 @@ def _profile_rules(profile: dict[str, Any]) -> list[tuple[re.Pattern[str], str]]
         (r"(year of (passing|graduation)|graduation year|passing year|\bbatch\b(?! size))", prefs["graduation_year"]),
         (r"(college|university|institute|school) name|^(college|university|institution)$", edu.get("institution", "")),
         (r"^(highest )?(degree|qualification|education)$", f"{edu.get('degree', '')} {edu.get('field', '')}".strip()),
-        (r"^(field of study|branch|specialization|specialisation|major|stream|discipline)", edu.get("field", "")),
+        (r"^(field of study|branch|specialization|specialisation|major|stream|discipline)\b", edu.get("field", "")),
         (r"willing to relocate|open to relocat", prefs["willing_to_relocate"]),
         # demographics: the user's own answers (Profile → diversity); empty = left to the AI / "prefer not to say"
         (r"^(gender|sex)\b|\bgender identity\b|^what is your gender|^your gender", div.get("gender") or p.get("gender", "")),
@@ -261,7 +229,7 @@ def _ctc_for(field: dict[str, Any], raw: str) -> str:
     amount = float(m.group(0))
     lpa = amount / 100000 if amount >= 1000 else amount
     hint = f"{field.get('label', '')} {field.get('placeholder', '')} {field.get('hint', '')}".lower()
-    if re.search(r"lpa|lakh|lac|l", hint) or (not re.search(r"inr|rupee|₹|per annum|annual|pa|monthly|per month", hint) and lpa < 100):
+    if re.search(r"lpa|lakh|lac|\bl\b", hint) or (not re.search(r"inr|rupee|₹|per annum|annual|\bpa\b|monthly|per month", hint) and lpa < 100):
         value = lpa
     elif re.search(r"monthly|per month", hint):
         value = lpa * 100000 / 12
@@ -275,7 +243,7 @@ def _shortest_notice(options: list[str]) -> str:
     best, best_days = "", 10**6
     for o in options:
         n = _norm(o)
-        if re.search(r"immediate|right away|asap|now|no notice", n):
+        if re.search(r"immediate|right away|asap|\bnow\b|no notice", n):
             return o
         m = re.search(r"(\d+(?:\.\d+)?)", n)
         if not m:
@@ -609,6 +577,10 @@ def _llm_batch(batch: list[dict[str, Any]], profile_text: str, job_context: str)
             bits.append(f"max {max_words} words")
         if f.get("required"):
             bits.append("required")
+        if f.get("section"):
+            bits.append(f"section: {str(f['section'])[:50]} (entry {int(f.get('entry') or 0) + 1})")
+        if f.get("error"):
+            bits.append(f"the page REFUSED the previous value: {str(f['error'])[:240]}")
         if f.get("options"):
             bits.append("options: " + " / ".join(str(o)[:100] for o in f["options"][:60]))
         lines.append(" | ".join(bits))
@@ -726,6 +698,33 @@ def _sanity(f: dict[str, Any], a: dict[str, Any], essay: bool) -> None:
         a.update(value="", needs_review=True, note="answer didn't fit this field")
 
 
+_TECH_Q = re.compile(r"(?:experience|exp\.?|worked|work(?:ing)? knowledge|knowledge|familiar(?:ity)?|proficien\w*|hands[- ]on|skilled)\s+"
+                     r"(?:\w+\s+){0,2}?(?:in|with|on|of|using)\s+(.+?)\s*\??\s*\??$", re.I)
+
+
+def _unknown_tech_answer(f: dict[str, Any], profile: dict[str, Any]) -> str | None:
+    """'Experience in Selenium and Java?' when NONE of the named tools is in the owner's file (skills, also_know, near list): the honest
+    answer is No / 0 (Nov 26: such questions went to the owner every time). Any tool he has -> None (the AI answers with his real years)."""
+    m = _TECH_Q.search(str(f.get("label") or "").strip())
+    if not m:
+        return None
+    items = [x.strip(" .?!*") for x in re.split(r",|/|\band\b|\bor\b|&", m.group(1)) if x.strip(" .?!*")]
+    if not items or len(items) > 5 or any(len(x.split()) > 3 or not re.search(r"[A-Z0-9+#]", x) for x in items):
+        return None   # not a list of tool names ("in this role", "with a startup")
+    sk = profile.get("skills") or {}
+    known = {str(s).lower() for r in (sk.get("rows") or []) for s in r.get("items", [])} | {str(s).lower() for s in sk.get("also_know") or []}
+    known |= {str(k).lower() for k in (sk.get("near") or {})}
+    words = {w for k in known for w in re.findall(r"[a-z0-9+#.]+", k)}
+    for x in items:
+        lx = x.lower()
+        if lx in known or any(w in words for w in re.findall(r"[a-z0-9+#.]+", lx)):
+            return None
+    opts = f.get("options") or []
+    if opts:
+        return next((o for o in opts if re.fullmatch(r"\s*no\s*", str(o), re.I)), None)
+    return "0" if f.get("type") == "number" or re.search(r"\byears?\b|how many|how much", str(f.get("label") or ""), re.I) else "No"
+
+
 def autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Answers for a list of form fields: [{id, value, source, needs_review}]."""
     answers_out = _autofill(fields, job_context, job)
@@ -735,7 +734,7 @@ def autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str,
     for a in answers_out:
         f = by_id.get(a["id"], {})
         # Never guess personal identity: unset gender/caste/religion -> "prefer not to say" (or blank).
-        for key, pattern in (("gender", r"gender|sex"), ("caste_category", r"caste|category.*(sc|st|obc|general)"), ("religion", r"religion")):
+        for key, pattern in (("gender", r"\bgender\b|\bsex\b"), ("caste_category", r"\bcaste\b|\bcategory\b.*(sc|st|obc|general)"), ("religion", r"\breligion\b")):
             set_value = str(profile.get("diversity", {}).get(key) or profile.get("personal", {}).get(key) or "").strip()
             if set_value:
                 continue  # the user's own answer is used (direct rule)
@@ -762,6 +761,9 @@ def _autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str
     for f in fields:
         if f.get("type") == "file":
             continue
+        if f.get("q_conf") == "none":   # the page reader could not read this field's question: an answer would be a guess (left for the owner)
+            answers[f["id"]] = {"id": f["id"], "value": "", "source": "unread", "needs_review": True, "note": "the question could not be read"}
+            continue
         custom = next((v for q, v in profile.get("custom_answers", {}).items() if _norm(q) and _norm(q) == _norm(f.get("label", ""))), None)
         direct = custom if custom is not None else _job_answer(f, job)
         review = False
@@ -777,6 +779,8 @@ def _autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str
                     direct = None  # no option means the same thing: the AI sees the options
         if direct is None:
             direct = _direct_answer(f, rules)
+        if direct is None:
+            direct = _unknown_tech_answer(f, profile)
         if direct is None:
             for_ai.append(f)
         else:

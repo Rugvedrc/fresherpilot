@@ -88,21 +88,64 @@
     return "";
   }
 
+  // The QUESTION of a control, the way a screen reader reads it (W3C accessible name): aria-labelledby alone, else aria-label, else its
+  // <label>, else title, else placeholder; then (lower trust) the text of a container that holds only this control. A question is never
+  // made of the input's name/id ("radio-button": 23 Naukri questions reached the AI with no question, Nov 24 audit). The source is kept:
+  // the server never answers a field whose question could not be read.
+  let lastSrc = "";
   function labelFor(el) {
-    const parts = [];
-    if (el.labels && el.labels.length) parts.push([...el.labels].map(textOf).join(" "));
+    lastSrc = "";
+    const chat = chatQuestion(el);
+    if (chat) { lastSrc = "chat"; return chat.slice(0, 300); }
     const ids = el.getAttribute("aria-labelledby");
-    if (ids) parts.push(ids.split(/\s+/).map((id) => textOf(byId(el, id))).join(" "));
-    if (el.getAttribute("aria-label")) parts.push(el.getAttribute("aria-label"));
-    if (!parts.length && el.id) {
-      // <label for=id> that el.labels misses (e.g. across a shadow root)
-      const lab = rootOf(el).querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lab) parts.push(textOf(lab));
+    if (ids) {
+      const t = clean(ids.split(/\s+/).map((id) => textOf(byId(el, id))).join(" "));
+      if (t) { lastSrc = "labelledby"; return t.slice(0, 300); }
     }
-    let label = clean(parts.join(" "));
-    if (!label) label = nearbyQuestion(el);
-    if (!label) label = clean(el.placeholder || el.getAttribute("title") || el.name || el.id || "");
-    return label.slice(0, 300);
+    const aria = clean(el.getAttribute("aria-label"));
+    if (aria && !/^(search|select|choose|type here)$/i.test(aria)) { lastSrc = "aria-label"; return aria.slice(0, 300); }
+    if (el.labels && el.labels.length) {
+      const t = clean([...el.labels].map(textOf).join(" "));
+      if (t) { lastSrc = "label"; return t.slice(0, 300); }
+    }
+    if (el.id) {  // <label for=id> that el.labels misses (e.g. across a shadow root)
+      const lab = rootOf(el).querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lab && textOf(lab)) { lastSrc = "label"; return textOf(lab).slice(0, 300); }
+    }
+    const near = nearbyQuestion(el);
+    if (near) { lastSrc = "nearby"; return near; }
+    const tp = clean(el.getAttribute("title") || el.placeholder || el.getAttribute("data-placeholder") || "");
+    if (tp && !/^(type here|search|select|choose)/i.test(tp)) { lastSrc = "placeholder"; return tp.slice(0, 300); }
+    return "";
+  }
+  const CONF = { chat: "high", labelledby: "high", "aria-label": "high", label: "high", legend: "high", nearby: "medium", group: "medium", placeholder: "low" };
+  const confOf = (src, label) => (label ? CONF[src] || "low" : "none");
+
+  // Chat-style question boxes (Naukri's recruiter questions, many ATS chatbots): the box itself is labelled with a greeting or nothing;
+  // the CURRENT question is the newest bot message above it. Works for text boxes AND radio / checkbox answers in the same drawer.
+  function chatQuestion(el) {
+    const box = el.closest('[class*="chatbot" i], [class*="chat-bot" i], [class*="Drawer" i] [class*="chat" i], [id*="chatbot" i]');
+    if (!box) return "";
+    const msgs = [...box.querySelectorAll('[class*="botMsg" i], [class*="bot-msg" i], [class*="botItem" i], [class*="bot_msg" i], [class*="msg" i][class*="bot" i]')]
+      .filter((m) => isVisible(m) && clean(m.innerText).length > 3 && !m.contains(el));
+    if (msgs.length) return clean(msgs[msgs.length - 1].innerText).slice(0, 300);
+    const lines = (box.innerText || "").split(/[\r\n]+/).map(clean).filter((l) => l.length > 8 && !/^(save|skip|send|type here)/i.test(l));
+    const q = [...lines].reverse().find((l) => /\?\s*$/.test(l));
+    return q ? q.slice(0, 300) : "";
+  }
+
+  // The section a field belongs to (nearest heading / legend before it): repeated blocks (Education 1, Education 2) are told apart by it.
+  function sectionOf(el) {
+    const heads = qsa("h1,h2,h3,h4,legend,[role=heading]").filter((h) => isVisible(h) && clean(h.innerText).length > 1 && clean(h.innerText).length < 90);
+    let best = "";
+    for (const h of heads) if (!h.contains(el) && (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) best = clean(h.innerText);
+    return best.slice(0, 80);
+  }
+
+  // Controls that are never part of an application: the site's own search / navigation boxes ("What" / "Where" on Indeed were filled).
+  function outOfScope(el) {
+    if ((el.getAttribute("type") || "").toLowerCase() === "search") return true;
+    return !!el.closest('nav, header, [role=search], [role=banner], [role=navigation], form[role=search], [class*="search-box" i], [class*="searchbar" i], [id*="search" i][class*="header" i]');
   }
 
   function hintFor(el) {
@@ -117,6 +160,8 @@
   // Question for a group of radios/checkboxes: legend, radiogroup label, or text around the group.
   function groupQuestion(els) {
     const first = els[0];
+    const chat = chatQuestion(first);
+    if (chat) return chat;
     const fieldset = first.closest("fieldset");
     if (fieldset) {
       const legend = fieldset.querySelector("legend");
@@ -137,7 +182,7 @@
       t = clean(t);
       if (t.length >= 2) return t.slice(0, 300);
     }
-    return clean(first.name || "");
+    return "";   // never the input's name ("radio-button"): no readable question = the field is not answered by guessing
   }
 
   function optionLabel(el) {
@@ -160,10 +205,20 @@
   let counter = 0;
   const registry = new Map(); // field id -> { type, els, field }
 
+  let entryCount = new Map();
   function register(type, els, extra) {
     const id = `jf${++counter}`;
     els.forEach((e) => (e.dataset.jfId = id));
-    const field = { id, type, ...extra };
+    const label = extra.label || "";
+    let q_conf;
+    if (type === "radio" || type === "checkbox_group") q_conf = !label ? "none" : chatQuestion(els[0]) || els[0].closest("fieldset,[role=radiogroup],[role=group]") ? "high" : "medium";
+    else if (type === "checkbox" || type === "file") q_conf = label ? "high" : "none";
+    else q_conf = confOf(lastSrc, label);
+    const section = sectionOf(els[0]);
+    const ek = `${section.replace(/[\s#\d]+$/, "").toLowerCase()}|${label.toLowerCase().replace(/[^a-z]/g, "").slice(0, 40)}|${type}`;
+    const entry = entryCount.get(ek) || 0;
+    entryCount.set(ek, entry + 1);
+    const field = { id, type, ...extra, q_conf, section, entry };
     registry.set(id, { type, els, field });
     return field;
   }
@@ -179,8 +234,10 @@
   function collect(overwrite) {
     registry.clear();
     alreadyFilled = 0;
+    entryCount = new Map();
     rootCache = roots();
     qsa("[data-jf-group]").forEach((n) => delete n.dataset.jfGroup);
+    qsa("[data-jf-id]").forEach((n) => delete n.dataset.jfId);   // stale marks made a custom dropdown invisible to every later collect (refill after an error)
     const fields = [];
     const doneGroups = new Set();
     const allControls = qsa("input, textarea, select, [role=radio], [role=checkbox], [role=combobox]:not(input), [aria-haspopup=listbox]:not(input), [contenteditable]:not([contenteditable=false]), [role=textbox]:not(input):not(textarea)");
@@ -193,7 +250,7 @@
     const controls = modal ? allControls.filter((c) => modal.contains(c)) : allControls;
 
     for (const el of controls) {
-      if (el.dataset.jfSkip) continue;
+      if (el.dataset.jfSkip || outOfScope(el)) continue;
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (tag === "input" && SKIP_TYPES.has(type)) continue;
@@ -203,7 +260,9 @@
         const key = `radio:${el.form ? [...document.forms].indexOf(el.form) : -1}:${el.name}`;
         if (!el.name || doneGroups.has(key)) continue;
         doneGroups.add(key);
-        const els = [...rootOf(el).querySelectorAll(`input[type=radio][name="${CSS.escape(el.name)}"]`)].filter(isUsable);
+        const els = [...rootOf(el).querySelectorAll(`input[type=radio][name="${CSS.escape(el.name)}"]`)].filter(isUsable)
+          // Naukri recruiter questions offer "Skip this question": a mandatory question must never be answered with it ("Your application was not accepted due to incomplete information")
+          .filter((e) => !(/(^|\.)naukri\.com$/.test(location.hostname) && /^skip( this question)?$/i.test(optionLabel(e))));
         if (!els.length) continue;
         if (!overwrite && els.some((e) => e.checked)) { alreadyFilled++; continue; }
         fields.push(register("radio", els, { label: groupQuestion(els), options: els.map(optionLabel), required: els.some((e) => e.required) }));
@@ -246,7 +305,7 @@
       // Custom dropdowns that aren't inputs: a button / div showing "Select..." that opens a list of options.
       if (tag !== "input" && tag !== "textarea" && tag !== "select" &&
           (el.getAttribute("role") === "combobox" || el.getAttribute("aria-haspopup") === "listbox")) {
-        if (!isVisible(el) || el.closest("[data-jf-id]") || el.querySelector("input:not([type=hidden])")) continue;
+        if (!isVisible(el) || (el.parentElement && el.parentElement.closest("[data-jf-id]")) || el.querySelector("input:not([type=hidden])")) continue;
         const shown = clean(textOf(el));
         if (!overwrite && shown && !PLACEHOLDER.test(shown)) { alreadyFilled++; continue; }
         const label = labelFor(el) || nearbyQuestion(el);
@@ -261,7 +320,9 @@
         if (el.parentElement && el.parentElement.closest("[contenteditable]:not([contenteditable=false])")) continue; // inner node of an editor
         if (!overwrite && clean(textOf(el))) { alreadyFilled++; continue; }
         const label = labelFor(el);
-        fields.push(register("textarea", [el], { label, hint: hintFor(el), placeholder: clean(el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || ""), required: isRequired(el, label) }));
+        // Naukri recruiter chat: long essays were rejected as "incomplete information" (Nov 24; short one-sentence answers were accepted): keep it to ~150 characters
+        const chatCap = /(^|\.)naukri\.com$/.test(location.hostname) ? { maxlength: 150 } : {};
+        fields.push(register("textarea", [el], { label, hint: hintFor(el), placeholder: clean(el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || ""), required: isRequired(el, label), ...chatCap }));
         continue;
       }
       if (!isUsable(el)) continue;
@@ -350,7 +411,7 @@
   async function setAndVerify(el, value) {
     setNativeValue(el, value);
     await new Promise((r) => setTimeout(r, 60));
-    if (el.isContentEditable || !("value" in el)) return true;
+    if (el.isContentEditable || !("value" in el)) return sameText(textOf(el), value) || clean(textOf(el)).length >= Math.min(clean(value).length, 20);  // read back (chat boxes)
     if (sameText(el.value, value) || (el.type === "number" && Number(el.value) === Number(value))) return true;
     // second technique: select the text and let the browser insert it like a user would (fires every native event)
     try {
@@ -367,13 +428,51 @@
     return el.type === "radio" || el.type === "checkbox" ? el.checked : el.getAttribute("aria-checked") === "true";
   }
 
-  // Options of an open dropdown: role=option items, or the items of the list it controls.
-  function visibleOptions(el) {
+  // Options of THIS dropdown: the list it controls (aria-controls / aria-owns / aria-activedescendant's list), else the rows that appeared
+  // after it was opened (`before` = the option nodes visible before opening). Never "every option on the page": an open menu elsewhere or
+  // another field's list supplied wrong options before (Nov 24 audit).
+  const OPTION_SEL = "[role=option], [role=listbox] li, ul[class*=option] li, [class*=menu] [class*=option]";
+  function visibleOptions(el, before) {
     const listId = el.getAttribute("aria-controls") || el.getAttribute("aria-owns");
     const list = listId && byId(el, listId);
     let opts = list ? [...list.querySelectorAll("[role=option], li")] : [];
-    if (!opts.length) opts = qsa("[role=option], [role=listbox] li, ul[class*=option] li, [class*=menu] [class*=option]");
-    return opts.filter(isVisible).filter((o) => clean(textOf(o)) && !o.getAttribute("aria-disabled"));
+    if (!opts.length && before) opts = qsa(OPTION_SEL).filter((o) => !before.has(o));
+    return opts.filter(isVisible).filter((o) => clean(textOf(o)) && o.getAttribute("aria-disabled") !== "true");
+  }
+  const optionsBefore = () => new Set(qsa(OPTION_SEL).filter(isVisible));
+  // Is the open list complete? (its scroll box hides nothing and aria-setsize does not say there are more rows)
+  function listComplete(opts) {
+    if (!opts.length) return false;
+    const box = opts[0].closest("[role=listbox], ul") || opts[0].parentElement;
+    if (box && box.scrollHeight > box.clientHeight + 2) return false;
+    const size = +(opts[0].getAttribute("aria-setsize") || 0);
+    return !(size && size > opts.length);
+  }
+  // Strict choice (same rule as the server's choose.match_option): the row equal to the value, else the ONE row holding every word of it.
+  const norm = (t) => clean(t).toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9+#. ]+/g, " ").replace(/\s+/g, " ").trim();
+  const words = (t) => norm(t).split(" ").filter((w) => w && !["the", "and", "of", "for", "in", "at", "to", "a", "an", "or"].includes(w));
+  function strictPick(opts, value) {
+    const v = norm(value);
+    const exact = opts.filter((o) => norm(textOf(o)) === v);
+    if (exact.length) return exact[0];
+    const vw = words(value);
+    if (!vw.length) return null;
+    const hits = opts.filter((o) => { const ow = new Set(words(textOf(o))); return vw.every((w) => ow.has(w)); });
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) {  // the row with the fewest extra words, only when it is the single best
+      const extra = hits.map((o) => words(textOf(o)).length - vw.length);
+      const best = Math.min(...extra);
+      const top = hits.filter((_, i) => extra[i] === best);
+      return top.length === 1 ? top[0] : null;
+    }
+    return null;
+  }
+  // What the control shows now (its own text / value, without the open list inside its wrapper)
+  function shownValue(el) {
+    if ("value" in el && el.tagName !== "BUTTON") return clean(el.value);
+    const c = el.cloneNode(true);
+    c.querySelectorAll("[role=listbox], ul, [aria-live], [role=status]").forEach((x) => x.remove());
+    return clean(c.textContent);
   }
 
   function openDropdown(el) {
@@ -394,38 +493,57 @@
   }
 
   async function readDropdownOptions(el) {
+    const before = optionsBefore();
     openDropdown(el);
     let opts = [];
     for (let i = 0; i < 6 && !opts.length; i++) {
       await sleep(120);
-      opts = visibleOptions(el);
+      opts = visibleOptions(el, before);
     }
-    const texts = [...new Set(opts.map((o) => clean(textOf(o))))].filter((t) => t && !PLACEHOLDER.test(t)).slice(0, 80);
+    const texts = [...new Set(opts.map((o) => clean(textOf(o))))].filter((t) => t && !PLACEHOLDER.test(t)).slice(0, 150);
+    const complete = texts.length < 150 && listComplete(opts);
     closeDropdown(el);
     await sleep(80);
-    return texts;
+    return { texts, complete };
   }
 
+  // A human's way with a dropdown: open it and look; if the row is not visible (a long list), TYPE the first letters of the answer and look
+  // again; click only the row that means the answer; then check the control really shows it. No row means it = false (never a neighbour).
   async function chooseComboOption(el, value) {
     const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
-    const v = clean(value).toLowerCase();
-    const word = (a, b) => new RegExp(`(^|[^a-z0-9])${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`).test(b);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (isInput) setNativeValue(el, attempt === 0 ? value : value.split(/[ ,(]/)[0]);  // search boxes: type to filter
+    const queries = [value, ...words(value).filter((w) => w.length >= 4).sort((a, b) => b.length - a.length).slice(0, 2), clean(value).slice(0, 3)]
+      .filter((q, i, a) => q && a.findIndex((x) => norm(x) === norm(q)) === i);
+    for (let attempt = 0; attempt < (isInput ? queries.length : 2); attempt++) {
+      const before = optionsBefore();
+      if (isInput) setNativeValue(el, queries[attempt]);   // search boxes: type to filter (full answer, then its distinctive word, then its first letters)
       openDropdown(el);
+      if (!isInput && attempt === 1) {   // a fixed list: typing letters jumps to the row that starts with them
+        for (const ch of clean(value).slice(0, 4)) el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: ch }));
+      }
       for (let i = 0; i < 8; i++) {
         await sleep(150);
-        const opts = visibleOptions(el);
+        const opts = visibleOptions(el, before);
         if (!opts.length) continue;
-        const t = (o) => clean(textOf(o)).toLowerCase();
-        const pick = opts.find((o) => t(o) === v) || opts.find((o) => word(v, t(o))) || opts.find((o) => word(t(o), v));
+        let pick = strictPick(opts, value);
+        // "Where do you live" type-aheads (LinkedIn "Location (city)": typing "Pune" lists "Pune District, Maharashtra, India", "Pune City, ...",
+        // "Pune/Pimpri-Chinchwad Area"...; the strict picker refused them all, the required field stayed empty and the job looped until "too
+        // many steps"). Only for city / location questions: a real place that STARTS with your city (a "City" row first, never an "Area").
+        if (!pick && /\b(city|location|current location|town|where do you live)\b/i.test(labelFor(el))) {
+          const city = norm(String(value).split(",")[0]);
+          const places = opts.filter((o) => norm(textOf(o)).startsWith(city) && /,/.test(textOf(o)) && !/\barea\b/i.test(textOf(o)));
+          pick = places.find((o) => /\bcity\b/i.test(textOf(o))) || places[0] || null;
+        }
         if (pick) {
+          const want = clean(textOf(pick));
           pick.scrollIntoView({ block: "nearest" });
           for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) {
             pick.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
           }
-          await sleep(100);
-          return true;
+          await sleep(200);
+          const shown = shownValue(el);
+          // read back: the control shows the chosen row (or, for search boxes that keep no text, the list closed)
+          if (shown ? words(want).every((w) => new Set(words(shown)).has(w)) || norm(shown) === norm(want) : !visibleOptions(el, before).length) return true;
+          return false;
         }
         break;
       }
@@ -486,7 +604,12 @@
         const text = (el.getAttribute("role") ? textOf(el) || el.getAttribute("aria-label") : optionLabel(el)).toLowerCase();
         if (wanted.includes(clean(text)) && !isChecked(el)) {
           el.click();
-          any = true;
+          await new Promise((r) => setTimeout(r, 60));
+          if (!isChecked(el)) {   // styled radios: the click lands on the label
+            const lab = el.labels && el.labels[0];
+            if (lab) { lab.click(); await new Promise((r) => setTimeout(r, 60)); }
+          }
+          any = isChecked(el) || any;   // read back: counted only when the option really is selected
         } else if (wanted.includes(clean(text))) any = true;
       }
       return any;
@@ -519,107 +642,54 @@
 
   // ---------------------------------------------------------------- entry point
 
-  // Auto-apply "never stop" fallback. Works on the DOM of the open dialog directly (not through the AI field list):
-  //  1. every blank question gets a best-effort answer (Yes for willingness/consent/relocate, No for sponsorship /
-  //     criminal-record style, numbers for years / CTC / notice, the profile's own links for URL boxes);
-  //  2. every box LinkedIn marks invalid ("Invalid input", "Enter a decimal number larger than 0.0"...) gets the next
-  //     candidate value, so a few rounds always find one the box accepts.
-  // Returns the number of fields it changed.
-  window.__jfForceFill = async () => {
-    const NEG = /sponsor|visa|disab|convict|criminal|felony|non-?compete|terminat|fired|relative|related to|currently employed|employee of|politically|pending|previously (been )?(employed|worked)|formerly|ever (been )?(employed|worked)|employed by|worked (for|at|with)|applied (on|for|to).{0,40}(before|previous|prior|occasion)|friends?\/relatives|referred|referral|bond(ed)?|board of directors|export control|u\.?s\.? (federal|government)|government (employee|official)|security clearance|conflict of interest|lawsuit|litigation|garnish|bankrupt/i;
-    const root = document.querySelector("dialog[open]") || document;
-    const setVal = (el, v) => {
-      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, "value").set.call(el, v);
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      el.dispatchEvent(new Event("blur", { bubbles: true }));
-    };
-    const labelOf = (el) => clean(el.getAttribute("aria-label") || (el.labels && el.labels[0] && el.labels[0].innerText) ||
-      (el.closest("fieldset") && el.closest("fieldset").querySelector("legend") && el.closest("fieldset").querySelector("legend").innerText) ||
-      (el.closest("div") && el.closest("div").parentElement ? el.closest("div").parentElement.innerText : "")).slice(0, 160);
-    const errorOf = (el) => {
-      const box = el.closest("div") && el.closest("div").parentElement;
-      const t = clean(box ? box.innerText : "");
-      const m = t.match(/(invalid input|enter a [^.]*|must be [^.]*|please enter [^.]*|required[^.]*|larger than [^.]*|between \d+ and \d+[^.]*)/i);
-      return el.getAttribute("aria-invalid") === "true" || /invalid|error/i.test(el.className || "") ? (m ? m[0] : "invalid") : (m && /invalid input|larger than|must be|enter a (decimal|whole|valid)/i.test(m[0]) ? m[0] : "");
-    };
-    const L = window.__jfLinks || {};
+  // VALIDATION REPAIR (replaces the old "never stop" ForceFill, which typed today's date into any date box, the first option of any list and
+  // 0/1/2/3 into any number box WITHOUT reading the question: Nov 24 audit). Now: only fields the page itself marks invalid / shows an error
+  // for are asked again, WITH the page's error text, through the same answer engine. No answer = left for the owner.
+  // LinkedIn Easy Apply: a recruiter's question may be a NUMBER box even when it reads like yes/no ("Do you have working experience in RAG
+  // pipeline?"); its only error is "Invalid input" (Nov 26: "Yes, 8 months" and "Yes" refused, "1" and "0.7" accepted). Say so to the answer engine.
+  function errorText(el) {
+    const t = errorTextRaw(el);
+    if (t && /linkedin\.com$/.test(location.hostname) && /invalid input/i.test(t) && el.tagName === "INPUT" && !/^\s*[\d.]+\s*$/.test(el.value || ""))
+      return t + " (LinkedIn: this box accepts ONLY A NUMBER: answer with the number of years, decimals allowed, e.g. 0.7 for 8 months; 0 if none)";
+    return t;
+  }
+  function errorTextRaw(el) {
+    const ids = el.getAttribute("aria-describedby") || el.getAttribute("aria-errormessage");
+    if (ids) {
+      const t = clean(ids.split(/\s+/).map((id) => textOf(byId(el, id))).join(" "));
+      if (t && /invalid|enter|must|required|please|between|larger|smaller|format|select|choose/i.test(t)) return t.slice(0, 160);
+    }
+    let node = el;
+    for (let lvl = 0; lvl < 3 && node && node.parentElement; lvl++, node = node.parentElement) {
+      const e = node.parentElement.querySelector('[role=alert], [class*="error" i], [class*="invalid" i], [class*="feedback" i]');
+      if (e && isVisible(e) && !e.contains(el) && clean(e.innerText).length > 2 && clean(e.innerText).length < 200) return clean(e.innerText);
+    }
+    return el.getAttribute("aria-invalid") === "true" ? "invalid value" : "";
+  }
+  window.__jfRepair = async () => {
+    const fields = collect(true).filter((f) => {
+      const el = registry.get(f.id).els[0];
+      const err = errorText(el);
+      if (err) f.error = err;
+      return !!err && f.type !== "file";
+    });
+    if (!fields.length) return 0;
+    let res;
+    try {
+      res = await send({ type: "jf-autofill", payload: { url: location.href, title: `${document.title} | ${textOf(qsa("h1")[0])}`.slice(0, 300),
+                                                         page_text: textOf(document.body).slice(0, 12000), fields, repair: true } });
+    } catch { return 0; }
     let n = 0;
-
-    // ---- text-like boxes
-    for (const el of root.querySelectorAll("input:not([type=hidden]):not([type=radio]):not([type=checkbox]):not([type=file]):not([type=submit]):not([type=button]), textarea")) {
-      if (el.closest("#__jf_status") || el.disabled || !el.offsetParent) continue;
-      if (el.getAttribute("role") === "combobox" || el.getAttribute("aria-autocomplete") === "list") continue;  // search-style dropdown: typing junk into it picked wrong options (Micron: country)
-      const label = labelOf(el).toLowerCase();
-      if (/optional/.test(label) && !el.value) continue;
-      const err = errorOf(el);
-      if (el.value && !err) continue;
-      const tries = Number(el.dataset.jfTry || 0);
-      let value;
-      if (/linkedin|github|portfolio|website|\burl\b|\blink\b/.test(label)) {
-        value = /linkedin/.test(label) ? L.linkedin : /github/.test(label) ? L.github : L.portfolio;
-        if (!value || (el.value && err === "")) continue;
-      } else if (el.type === "date") {
-        value = new Date().toISOString().slice(0, 10);
-      } else if (el.type === "email" || /e-?mail/.test(label)) {
-        continue;  // prefilled by LinkedIn from the account
-      } else if (el.tagName === "TEXTAREA" || el.maxLength > 200) {
-        value = "Recent B.E. IT graduate with hands-on Python, AI/ML and backend project experience; keen to learn and contribute from day one.";
-      } else {
-        // LinkedIn's single-line questions are almost always numeric ("years", "CTC", "notice", even "last working date")
-        let cands;
-        if (/ctc|salary|compensation|lpa|stipend|expected/.test(label)) cands = /current|present|last|existing/.test(label) ? ["0", "1"] : ["400000", "4", "300000"];
-        else if (/notice|joining|available|days/.test(label)) cands = ["0", "15", "1"];
-        else if (/name|manager|supervisor|location|city|place|employee id|employee number|department|designation|reason|why|describe|explain|specify|please state|company|organi[sz]ation/.test(label)) cands = ["NA", "Not applicable", "N/A"];
-        else cands = ["0", "1", "2", "3"];
-        if (/larger than 0|greater than 0|positive|at least 1/.test(err)) cands = cands.filter((c) => Number(c) > 0).concat(["1", "2"]);
-        const m = err.match(/between (\d+) and (\d+)/i);
-        if (m) cands = [m[1], String(Math.round((+m[1] + +m[2]) / 2)), m[2]];
-        if (/text|characters|letters|alphabet/.test(err)) cands = ["NA", "Fresher", "None"];
-        value = cands[Math.min(tries, cands.length - 1)];
-        if (tries >= cands.length) value = ["NA", "1", "0", "Yes"][tries % 4];  // last resorts
-      }
-      if (value === undefined || value === null || String(el.value) === String(value)) { el.dataset.jfTry = String(tries + 1); if (!err) continue; }
-      el.dataset.jfTry = String(tries + 1);
-      setVal(el, String(value));
-      n++;
-      await sleep(150);
-    }
-
-    // ---- dropdowns
-    for (const el of root.querySelectorAll("select")) {
-      if (el.disabled || !el.offsetParent) continue;
-      const opts = [...el.options].filter((o) => o.value && !/^(select|choose|please)/i.test(clean(o.text)));
-      const cur = el.options[el.selectedIndex];
-      if (!opts.length || (cur && cur.value && !/^(select|choose|please)/i.test(clean(cur.text)) && !errorOf(el))) continue;
-      const label = labelOf(el).toLowerCase();
-      const want = NEG.test(label) ? /^no\b/i : /^yes\b|^i (agree|accept|consent)|^agree|^accept/i;
-      const pick = opts.find((o) => want.test(clean(o.text))) || opts.find((o) => /^yes\b/i.test(clean(o.text))) ||
-        (/year|experience/.test(label) ? opts.find((o) => /^(0|less than|fresher|no experience)/i.test(clean(o.text))) : null) || opts[0];
-      setVal(el, pick.value);
-      n++;
-      await sleep(150);
-    }
-
-    // ---- radio groups with nothing chosen (LinkedIn: the input is hidden, the option text sits in the next element)
-    const groups = {};
-    root.querySelectorAll("input[type=radio]").forEach((r) => { (groups[r.name] = groups[r.name] || []).push(r); });
-    for (const g of Object.values(groups)) {
-      if (g.some((r) => r.checked)) continue;
-      const text = (r) => clean((r.labels && r.labels[0] && r.labels[0].innerText) || (r.parentElement && r.parentElement.nextElementSibling && r.parentElement.nextElementSibling.textContent) || r.getAttribute("aria-label") || r.value);
-      const q = clean(g[0].getAttribute("aria-label") || labelOf(g[0])).toLowerCase();
-      const want = NEG.test(q) ? /^no\b/i : /^yes\b|^i (agree|accept|consent)|^agree|^accept/i;
-      const pick = g.find((r) => want.test(text(r))) || g.find((r) => /^yes\b/i.test(text(r))) || g[0];
-      pick.click();
-      n++;
-      await sleep(150);
+    for (const a of res.answers || []) {
+      const entry = registry.get(a.id);
+      if (!entry || !a.value || a.needs_review) continue;
+      try { if (await apply(entry, a.value)) { n++; mark(entry, true); } } catch { /* left for the owner */ }
     }
     return n;
   };
 
   window.__jobFinderFill = async (overwrite) => {
-    const summary = { found: 0, filled: 0, review: 0, files: 0, already: 0, job: null, error: null, missing_profile: [] };
+    const summary = { found: 0, filled: 0, review: 0, files: 0, already: 0, job: null, error: null, missing_profile: [], left: [] };
     try {
       // Job SEARCH / listing pages have filter boxes, not an application: never type into them (Nov 12: Naukri's
       // search filters were "filled" with profile data).
@@ -638,8 +708,8 @@
 
       for (const f of fields.filter((x) => x.type === "combobox" && !(x.options && x.options.length)).slice(0, 25)) {
         try {
-          const opts = await readDropdownOptions(registry.get(f.id).els[0]);
-          if (opts.length) f.options = opts;
+          const r = await readDropdownOptions(registry.get(f.id).els[0]);
+          if (r.texts.length) { f.options = r.texts; f.options_complete = r.complete; }
         } catch {}
       }
       const askFields = fields.filter((f) => f.type !== "file");
@@ -691,7 +761,10 @@
           }
         }
         if (ok && !a.needs_review) summary.filled++;
-        else summary.review++;
+        else {
+          summary.review++;
+          if (entry.field.required) summary.left.push((entry.field.label || "a question without a readable label").slice(0, 90));
+        }
         mark(entry, ok && !a.needs_review, a.value ? "please check this answer" : "no answer in your profile");
       }
       toast(`FresherPilot filled ${summary.filled + summary.files} field(s). ${summary.review} need your review (orange outline). Nothing was submitted.`);

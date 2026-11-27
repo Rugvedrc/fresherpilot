@@ -152,11 +152,12 @@ def _scan(m: imaplib.IMAP4_SSL, folder: str, since: float, tokens: list[str], wa
     return None
 
 
-def wait(host: str, since: float, want: str = "any", minutes: float = 4.0, brands: tuple | list = ()) -> tuple[str, str] | None:
-    """('code', '123456') | ('link', 'https://...') | None. Polls Gmail every ~8 s (inbox, then spam)."""
+def wait(host: str, since: float, want: str = "any", minutes: float = 4.0, brands: tuple | list = (), loose: bool = False) -> tuple[str, str] | None:
+    """('code', '123456') | ('link', 'https://...') | None. Polls Gmail every ~8 s (inbox, then spam).
+    loose = do not require the mail to name the portal (a verification mail sent by the ATS vendor often does not): any recent verification mail."""
     if not configured():
         return None
-    tokens = _tokens(host) + [w for b in brands for w in re.split(r"[^a-z0-9]+", str(b).lower()) if len(w) >= 4 and w not in ("limited", "private", "technologies", "services", "india", "solutions")]
+    tokens = [] if loose else _tokens(host) + [w for b in brands for w in re.split(r"[^a-z0-9]+", str(b).lower()) if len(w) >= 4 and w not in ("limited", "private", "technologies", "services", "india", "solutions")]
     end = time.time() + minutes * 60
     while time.time() < end:
         got = from_inbox(since, tokens, want)   # the watcher already saw it (and sent it to Telegram)
@@ -227,3 +228,17 @@ def wait_mail(host: str, since: float, brands: tuple | list = (), minutes: float
             pass
         time.sleep(8)
     return None
+
+
+CONFIRM_RX = (r"(application (has been |was |is )?(successfully )?(received|submitted|sent)|received your application|thank(s| you) for (applying|your application|your interest)|"
+              r"we(?:'ve| have) received|successfully (applied|submitted)|your application (to|for|has))")
+
+
+def wait_confirmation(host: str, since: float, brands: tuple | list = (), minutes: float = 1.5) -> str:
+    """Subject of the "application received / thank you for applying" mail the portal sends after a submit ('' when none came in time).
+    A second proof next to the page's own message; never blocks the result."""
+    try:
+        got = wait_mail(host, since, brands=brands, minutes=minutes, pattern=CONFIRM_RX)
+    except Exception:  # noqa: BLE001
+        got = None
+    return (got[0] if got else "")[:100]

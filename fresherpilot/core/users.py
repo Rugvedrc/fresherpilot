@@ -626,7 +626,7 @@ def key(name: str) -> str:
     saved = (_keys[uid].get(name) or "").strip() if uid and uid in _keys else ""
     if not is_owner:
         return saved
-    if name in ("GROQ_API_KEY", "NVIDIA_API_KEY"):
+    if name in ("GROQ_API_KEY", "NVIDIA_API_KEY", "APIFY_API_KEY"):
         # The owner may list extra AI keys in .env as GROQ_API_KEY1, GROQ_API_KEY2, ... (or comma-separated).
         # All of them are used together, saved key first, duplicates removed.
         parts = [saved] + [os.getenv(name + s) or "" for s in ["", *map(str, range(1, 21)), *(f"_{i}" for i in range(1, 21))]]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import unicodedata
 from typing import Any, Callable
 
 from .answerbank import alias_match, bank_answer, alts as _alts
@@ -15,47 +16,14 @@ MARKETING = re.compile(r"(follow |newsletter|marketing|promotional|job alerts?|e
 
 
 def _norm(t: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%< -]+", " ", (t or "").lower())).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%< -]+", " ", unicodedata.normalize('NFKD', (t or "")).encode('ascii', 'ignore').decode().lower())).strip()
 
 
 def match_option(value: str, options: list[str]) -> str:
-    if not value or not options:
-        return ""
-    v = _norm(value)
-    norm = {o: _norm(o) for o in options if str(o).strip()}
-    for o, n in norm.items():
-        if n == v:
-            return o
-    if v in {"yes", "true", "y"}:
-        for o, n in norm.items():
-            if n.startswith("yes") or n in {"y", "true"}:
-                return o
-    if v in {"no", "false", "n"}:
-        for o, n in norm.items():
-            if n == "no" or n.startswith("no ") or n.startswith("no,") or n in {"n", "false"}:
-                return o
-    if re.fullmatch(r"\d+(?:\.\d+)?", v):
-        x = float(v)
-        for o, n in norm.items():
-            r = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)", n)
-            if r and float(r.group(1)) <= x <= float(r.group(2)):
-                return o
-            lt = re.search(r"(less than|under|below|<)\s*(\d+)", n)
-            if lt and x < float(lt.group(2)):
-                return o
-            mp = re.search(r"(\d+(?:\.\d+)?)\s*\+|(\d+(?:\.\d+)?)\s*(?:or more|and above)", n)
-            if mp and x >= float(mp.group(1) or mp.group(2)):
-                return o
-            if x == 0 and re.search(r"\bfresher\b|\bno experience\b|^0$|\bnone\b", n):
-                return o
-    for o, n in norm.items():
-        if min(len(v), len(n)) >= 2 and (re.search(rf"(?<![a-z0-9]){re.escape(v)}(?![a-z0-9])", n) or re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", v)):
-            return o
-    a = alias_match(value, options)
-    if a:
-        return a
-    best = difflib.get_close_matches(v, list(norm.values()), n=1, cutoff=0.72)
-    return next((o for o, n in norm.items() if n == best[0]), "") if best else ""
+    """The one strict matcher (choose.match_option): exact / yes-no / range / alias / all-words in ONE row, else ""."""
+    from .choose import match_option as _strict
+
+    return _strict(value, options)
 
 
 def ctc_for(field: dict[str, Any], raw: str) -> str:
@@ -92,7 +60,7 @@ def as_app_field(f: dict[str, Any]) -> dict[str, Any]:
     return {"id": f["id"], "name": f.get("name", ""), "type": kind, "label": label, "options": f.get("options") or [], "placeholder": f.get("placeholder", ""),
             "maxlength": f.get("maxlength") or None, "hint": f.get("hint", ""), "required": f["required"],
             "expects": describe(sp) if f["kind"] not in ("combo", "select", "radio", "checkbox", "file") else "",
-            "error": f.get("error") or f.get("validation") or ""}
+            "error": f.get("error") or f.get("validation") or "", "entry": f.get("entry") or 0, "section": f.get("section") or ""}
 
 
 def compact_profile(profile: dict[str, Any]) -> str:
@@ -138,6 +106,8 @@ def resolve(fields: list[dict[str, Any]], profile: dict[str, Any], job: dict[str
             continue
         if f.get("disabled") or f.get("readonly"):
             continue   # the page does not let us type here (auto-filled / locked)
+        if f.get("q_conf") == "none" and k != "checkbox":
+            continue   # the question cannot be read: a value would be a guess (an optional field stays empty, a required one reaches the owner)
         specs[f["id"]] = spec_for(f)
         if f.get("error") or f.get("validation"):
             learn_error(specs[f["id"]], f.get("error") or f.get("validation"))
@@ -163,7 +133,7 @@ def resolve(fields: list[dict[str, Any]], profile: dict[str, Any], job: dict[str
                 v = ctc_for(app, v[4:])
             if v == "" and not f["required"]:
                 continue
-            if v and app["options"] and (k != "combo" or len(app["options"]) <= 25):   # a short list was read completely: the answer must be one of its rows (a long
+            if v and app["options"] and (k != "combo" or f.get("options_complete")):   # a short list was read completely: the answer must be one of its rows (a long
                 m = match_option(v, app["options"])                                      # custom list shows only some rows: set_combo types ahead there)
                 v = m if m else None
             if v is not None:

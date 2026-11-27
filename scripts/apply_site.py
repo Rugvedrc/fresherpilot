@@ -43,8 +43,12 @@ def local_ai(system: str, user: str, schema: dict):
     from fresherpilot.jobs import llm_filter
 
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    content, _model = llm_filter._create(llm_filter._client(), messages, schema=schema, name="apply_fields",
-                                         models=["openai/gpt-oss-120b", "openai/gpt-oss-20b"], effort="low")
+    # Speed (owner, Nov 20: "very slowly"): the 20b model answers a page plan in ~2-4 s, the 120b in ~10-15 s. 20b first; the strong model
+    # takes over while the engine reports a stuck page (cloud.hard).
+    from applybot import cloud as _cloud
+
+    models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"] if _cloud.hard else ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]   # every Groq model first, NVIDIA last (llm_filter._create)
+    content, _model = llm_filter._create(llm_filter._client(), messages, schema=schema, name="apply_fields", models=models, effort="low")
     return json.loads(content).get("r")
 
 
@@ -57,6 +61,8 @@ def main() -> int:
     ap.add_argument("--live", action="store_true", help="press the final Submit (default: fill only)")
     ap.add_argument("--keep", type=float, default=15.0, help="minutes the window stays open when it needs you")
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--resume", default="", help="PDF to upload instead of the master resume (the job's tailored resume)")
+    ap.add_argument("--record", action="store_true", help="after a run started by hand: write the result into the app (applied mark, log, Telegram line) like a queued run does")
     ap.add_argument("--recover-first", action="store_true", help="the portal account exists but its password is unknown: reset it by email first (user name = your email)")
     a = ap.parse_args()
     _load_env()
@@ -65,7 +71,7 @@ def main() -> int:
     ud = _user_dir()
     profile = json.loads((ud / "applicant_profile.json").read_text(encoding="utf-8"))
     os.environ.setdefault("GMAIL_USER", profile["personal"]["email"])
-    resume = next(iter(sorted(glob.glob(str(ud / "*Resume.pdf")))), "")
+    resume = a.resume if a.resume and os.path.exists(a.resume) else next(iter(sorted(glob.glob(str(ud / "*Resume.pdf")))), "")
     if not resume:
         print('RESULT ' + json.dumps({"status": "failed", "detail": "no resume PDF in the user folder"}))
         return 1
@@ -102,11 +108,25 @@ def main() -> int:
 
     job = {"id": 0, "url": a.url, "title": a.title, "company": a.company, "uid": a.uid}
     with sync_playwright() as p:
-        try:   # the real Chrome (visible): far fewer bot challenges than the bundled headless Chromium
-            browser = p.chromium.launch(channel="chrome", headless=a.headless, args=["--disable-blink-features=AutomationControlled"],
-                                        ignore_default_args=["--enable-automation"])
-        except Exception:  # noqa: BLE001
-            browser = p.chromium.launch(headless=a.headless, args=["--disable-blink-features=AutomationControlled"])
+        browser = None
+        ctx = None
+        # The runner's OWN Chrome profile (users/<id>/chrome_profile): it stays signed in to the owner's Google account (signed in once by hand with
+        # `python -m scripts.google_signin`), so "Sign in with Google" on any portal just picks the account: no password typed, no Google security
+        # check. Cookies of every portal persist in it too. If the profile cannot be opened (a stale Chrome holds it) a temporary one is used.
+        try:
+            ctx = p.chromium.launch_persistent_context(str(ud / "chrome_profile"), channel="chrome", headless=a.headless,
+                                                       args=["--disable-blink-features=AutomationControlled"], ignore_default_args=["--enable-automation"],
+                                                       viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata")
+            print("using the runner's own Chrome profile (signed in to Google once)", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"own Chrome profile not available ({str(exc)[:60]}): temporary profile", flush=True)
+            ctx = None
+        if ctx is None:
+            try:   # the real Chrome (visible): far fewer bot challenges than the bundled headless Chromium
+                browser = p.chromium.launch(channel="chrome", headless=a.headless, args=["--disable-blink-features=AutomationControlled"],
+                                            ignore_default_args=["--enable-automation"])
+            except Exception:  # noqa: BLE001
+                browser = p.chromium.launch(headless=a.headless, args=["--disable-blink-features=AutomationControlled"])
         # Saved login per portal (cookies after a successful sign-in + MFA): the next run for the same portal is already signed in,
         # so no new sign-in, no new code e-mail (owner, Nov 18: repeated logins / codes are a lock-out risk)
         from urllib.parse import urlparse
@@ -115,12 +135,25 @@ def main() -> int:
         sess_dir = ud / "site_sessions"
         sess_dir.mkdir(exist_ok=True)
         sess_file = sess_dir / f"{host}.json"
-        state = str(sess_file) if sess_file.exists() and time.time() - sess_file.stat().st_mtime < 12 * 3600 else None
-        ctx = browser.new_context(viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata", storage_state=state)
-        if state:
-            print("using the saved login for " + host, flush=True)
+        state = str(sess_file) if sess_file.exists() and time.time() - sess_file.stat().st_mtime < float(os.environ.get("APPLYBOT_SESSION_H", "72")) * 3600 else None
+        if ctx is None:
+            ctx = browser.new_context(viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata", storage_state=state)
+            if state:
+                print("using the saved login for " + host, flush=True)
         # Career sites ask "allow location access?" (Micron...): the page freezes behind Chrome's prompt. Allow it with the coordinates of the
         # candidate's OWN city (profile), so nothing waits for a click.
+        try:   # owner, Nov 20: any permission a page asks for is granted (location, notifications, clipboard); camera / microphone are never needed
+            ctx.grant_permissions(["geolocation", "notifications", "clipboard-read", "clipboard-write"])
+        except Exception:  # noqa: BLE001
+            pass
+
+        def _accept_dialog(d) -> None:   # alert / confirm / beforeunload popups would freeze the page: OK them
+            try:
+                d.accept()
+            except Exception:  # noqa: BLE001
+                pass
+
+        ctx.on("page", lambda pg: pg.on("dialog", _accept_dialog))
         try:
             geo = {"pune": (18.5204, 73.8567), "mumbai": (19.0760, 72.8777), "bengaluru": (12.9716, 77.5946), "bangalore": (12.9716, 77.5946), "hyderabad": (17.3850, 78.4867)}
             c = geo.get(str((profile.get("personal") or {}).get("city") or "").strip().lower())
@@ -136,6 +169,20 @@ def main() -> int:
             except Exception:  # noqa: BLE001
                 pass
         ctx.set_default_timeout(15000)
+        if os.environ.get("APPLYBOT_LIGHT", "0") == "1":   # images, video and fonts are most of a page's CPU / GPU cost and no form needs them
+            def _light(route) -> None:
+                try:
+                    if route.request.resource_type in ("image", "media", "font"):
+                        route.abort()
+                    else:
+                        route.continue_()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            try:
+                ctx.route("**/*", _light)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             shots = ud / "site_shots"
             shots.mkdir(exist_ok=True)
@@ -149,7 +196,19 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             detail = f"runner error: {str(exc)[:200]}"
         save_session()
+        if detail.startswith("DRY RUN"):   # keep what the final review page said, so what was filled can be checked afterwards
+            try:
+                (ud / "site_shots" / (re.sub(r"[^A-Za-z0-9_-]+", "_", a.uid or "job") + "_review.txt")).write_text(run.page.inner_text("body")[:12000], encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
         print("RESULT " + json.dumps({"status": status, "detail": detail[:500], "steps": run.steps[-12:]}), flush=True)
+        if a.record and a.uid:   # a run started by hand is not seen by the app's queue: record it the same way the queue does
+            try:
+                from fresherpilot.apply import site_apply
+                site_apply._finish({"uid": a.uid, "title": a.title, "company": a.company, "ats": ""}, status, detail)
+                print("recorded in the app", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"could not record in the app: {str(exc)[:80]}", flush=True)
         if status not in ("applied", "already_applied"):   # evidence for every run that did not finish: what the page looked like + the last steps
             try:
                 import shutil
@@ -161,7 +220,7 @@ def main() -> int:
                 if shot and os.path.exists(shot):
                     shutil.copy(shot, fdir / "page.png")
                 (fdir / "meta.json").write_text(json.dumps({
-                    "uid": a.uid, "url": a.url, "status": status, "code": _fl.classify(detail, status), "detail": detail[:500],
+                    "uid": a.uid, "title": a.title, "company": a.company, "url": a.url, "status": status, "code": _fl.classify(detail, status), "detail": detail[:500],
                     "steps": run.steps[-25:], "at": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False, indent=1), encoding="utf-8")
             except Exception:  # noqa: BLE001
                 pass
@@ -171,6 +230,7 @@ def main() -> int:
         cmd_dir.mkdir(exist_ok=True)
         cmd_file = cmd_dir / ((a.uid.replace(":", "_") or "job") + ".json")
         end_wait = time.time() + a.keep * 60
+        errors = 0
         while status in ("needs_you", "blocked") and not a.headless and time.time() < end_wait:
             try:
                 if all(pg.is_closed() for pg in ctx.pages):   # the window was closed
@@ -186,11 +246,30 @@ def main() -> int:
                     print("RESULT " + json.dumps({"status": status, "detail": detail[:500], "steps": run.steps[-12:]}), flush=True)
                     end_wait = time.time() + a.keep * 60
                 run.page.wait_for_timeout(1500) if not run.page.is_closed() else time.sleep(1.5)
-            except Exception:  # noqa: BLE001
-                break
+                errors = 0
+            except Exception as exc:  # noqa: BLE001
+                # a tab that closed or navigated while we waited must NOT end the wait (Amazon sign-in, Nov 23: the window vanished 3 minutes in while the
+                # owner was still meant to sign in). Only a window that is really gone, or a run of errors, ends it.
+                errors += 1
+                print(f"waiting for you: {str(exc)[:80]} ({errors})", flush=True)
+                try:
+                    if not [pg for pg in ctx.pages if not pg.is_closed()] or errors >= 8:
+                        break
+                    run.page = next(pg for pg in ctx.pages if not pg.is_closed())
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(1.5)
+        try:   # the window is gone: the row stops being "waiting for you" in the app
+            for m in sorted((ud / "failures").glob("*" + re.sub(r"[^A-Za-z0-9_-]+", "_", a.uid or "job")[:60]), reverse=True)[:1]:
+                meta = json.loads((m / "meta.json").read_text(encoding="utf-8"))
+                meta["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                (m / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             ctx.close()
-            browser.close()
+            if browser:
+                browser.close()
         except Exception:  # noqa: BLE001
             pass
     return 0

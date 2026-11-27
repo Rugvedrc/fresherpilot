@@ -12,7 +12,8 @@ Codes (first match wins, order matters):
   validation_loop     same step repeated, nothing changed
   too_many_steps      step budget used up
   stuck_timeout       took over / stuck page
-  page_error          tab/frame crashed, kept reloading, closed
+  browser_closed      no Chrome window / the tab was closed: the browser's state, never the site's fault (no breaker, no fail count)
+  page_error          frame crashed, kept reloading
   button_not_found    no usable apply/next/submit button
   user_skipped        stopped or skipped by the owner
   other"""
@@ -22,6 +23,7 @@ import re
 from typing import Any
 
 _RULES: list[tuple[str, re.Pattern[str]]] = [(c, re.compile(p, re.I)) for c, p in [
+    ("browser_closed", r"no current window|no tab with id|tab (was )?closed|the tab was closed|window was closed|chrome window was closed"),
     ("closed_posting", r"no longer accepting|not (currently )?accepting|applications? (are )?closed|unavailable or removed|"
                        r"job (has )?expired|position (has been )?filled|job removed|closed or removed|removed or the job id|posting (is|has been) (closed|removed)|"
                        r"no specific job listing"),
@@ -36,7 +38,7 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [(c, re.compile(p, re.I)) for c, p i
     ("wrong_page", r"not the (actual|specific) job|'not found'|not found|isn't available|homepage|fraud-reporting"),
     ("too_many_steps", r"too many steps"),
     ("stuck_timeout", r"took over|stuck|timed? ?out|no result within|killed"),
-    ("page_error", r"frame with id|error page|kept reloading|keeps reloading|tab (was )?closed|no tab with id|no current window|"
+    ("page_error", r"frame with id|error page|kept reloading|keeps reloading|"
                    r"tabs cannot be edited|cannot read properties|extension stopped answering"),
     ("button_not_found", r"chosen button disappeared|no (visible|listed)|couldn't find a safe button|no clickable"),
     ("needs_human", r"answer:|assessment|email a link|project|upload|cv upload|requires the candidate|needs you:|"
@@ -75,17 +77,25 @@ def summarize(log: list[dict[str, Any]]) -> dict[str, Any]:
 BREAKING = {"page_error", "button_not_found", "validation_loop", "too_many_steps", "stuck_timeout", "wrong_page"}
 
 
-def tripped_sources(log: list[dict[str, Any]], window: int = 5, limit: int = 3, max_age_h: float = 12.0) -> dict[str, int]:
+def tripped_sources(log: list[dict[str, Any]], window: int = 5, limit: int = 3, max_age_h: float = 12.0,
+                    cooldown_min: float = 30.0) -> dict[str, int]:
     """{source: breaking failures among its last `window` finished attempts} for sources at/over `limit`.
     A finished attempt = applied / skipped / failed / parked line carrying a uid "<Source>:<id>". Only the last
-    `max_age_h` hours count, so a broken site is retried the next day (after a fix or a site recovery)."""
+    `max_age_h` hours count. A tripped site is also released `cooldown_min` minutes after its LAST attempt, so one trial
+    job goes through (a failed trial renews the pause, a success clears it): it no longer stays blocked all day."""
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc).timestamp()
     last: dict[str, list[bool]] = {}
+    latest: dict[str, float] = {}
     for line in log:
         uid = str(line.get("uid") or "")
         ev = line.get("event")
+        if ev == "breaker_reset":  # a fix was shipped: forget the earlier breakage (all sites, or the one in "detail")
+            for src in ([str(line.get("detail"))] if line.get("detail") else list(last)):
+                last.pop(src, None)
+                latest.pop(src, None)
+            continue
         if ":" not in uid or ev not in ("applied", "skipped", "failed", "parked"):
             continue
         try:
@@ -97,4 +107,6 @@ def tripped_sources(log: list[dict[str, Any]], window: int = 5, limit: int = 3, 
         src = uid.split(":", 1)[0]
         broke = ev in ("skipped", "failed", "parked") and classify(str(line.get("detail") or ""), ev) in BREAKING
         last.setdefault(src, []).append(broke)
-    return {s: sum(v[-window:]) for s, v in last.items() if sum(v[-window:]) >= limit}
+        latest[src] = max(latest.get(src, 0.0), at)
+    return {s: sum(v[-window:]) for s, v in last.items()
+            if sum(v[-window:]) >= limit and now - latest.get(s, 0.0) < cooldown_min * 60}

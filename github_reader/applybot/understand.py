@@ -30,6 +30,10 @@ async (maxMs) => {
     const busy = Array.from(document.querySelectorAll(busySel)).some((e) => visible(e) && !/search|filter/i.test(e.className && e.className.toString()));
     const quiet = Date.now() - lastMut > 600;
     if (document.readyState === 'complete' && !busy && quiet) { mo.disconnect(); return 'ready'; }
+    // A "spinner" element that stays on screen while the page itself has stopped changing is a permanent widget (Workday keeps several in
+    // every page): after 3.5 s of a quiet DOM with real controls present the page is ready. Waiting out the full limit cost ~10 s per step.
+    if (document.readyState === 'complete' && busy && Date.now() - lastMut > 1200 && Date.now() - t0 > 3500 &&
+        document.querySelectorAll('input:not([type=hidden]),select,textarea,button,[role=button],a[href]').length > 3) { mo.disconnect(); return 'ready'; }
     why = document.readyState !== 'complete' ? 'loading' : busy ? 'spinner' : 'changing';
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -290,7 +294,7 @@ def conform(sp: dict, value: str, profile: dict | None = None) -> tuple[str, str
         v = m.group(0)
     elif sem == "date":
         ymd = _parse_date(v)
-        if not ymd and re.search(r"immediate|asap|now|^0|within 15|serving", v, re.I) and re.search(r"avail|join|start|from|earliest|notice", sp.get("hay", "")):
+        if not ymd and re.search(r"immediate|asap|now|^0\b|within 15|serving", v, re.I) and re.search(r"avail|join|start|from|earliest|notice", sp.get("hay", "")):
             t = date.today()
             ymd = (t.year, t.month, t.day)   # "Immediate" notice period asked as a date = today
         if not ymd:

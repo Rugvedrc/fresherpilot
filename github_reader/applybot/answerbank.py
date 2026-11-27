@@ -10,42 +10,46 @@ An answer the bank is not sure about is still returned but flagged for review. A
 from __future__ import annotations
 
 import re
-from datetime import date
+import unicodedata
+from datetime import date, timedelta
 from typing import Any, Callable
 
 
 def _n(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%@ ]+", " ", (text or "").lower())).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%@ ]+", " ", unicodedata.normalize('NFKD', (text or '')).encode('ascii', 'ignore').decode().lower())).strip()
 
 
 # ------------------------------------------------------------------ option aliases
 # Each group = words that mean the same thing in a form option. Matching is on normalized text.
 _GROUPS: list[list[str]] = [
-    ["india", "in", "ind", "republic of india", "bharat", "indian", "+91", "91", "in +91", "india +91", "+91 india", "india 91"],
-    ["indian citizen", "citizen of india", "i am a citizen of india", "citizen", "indian national", "india citizen"],
+    # Nov 24 audit: an alias group must hold words of EQUAL meaning in every form. Removed: "indian" (matched "British Indian Ocean
+    # Territory"), "graduate"/"graduation" (= postgraduate in US degree lists), "agree" (consent is not "yes"), "none"/"not applicable"
+    # (not "no"), "student"/"graduate student" (not "fresher"), the source group's linkedin/website/other/social media (different answers).
+    ["india", "in", "ind", "republic of india", "bharat", "+91", "91", "in +91", "india +91", "+91 india", "india 91"],
+    ["indian citizen", "citizen of india", "i am a citizen of india", "indian national", "india citizen"],
     ["male", "m", "man", "mr", "mr.", "he him", "he/him"],
-    ["yes", "y", "true", "yes i am", "yes i do", "yes i have", "i am", "i do", "i have", "agree"],
-    ["no", "n", "false", "no i am not", "no i do not", "no i don t", "i am not", "i do not", "i dont", "none", "not applicable", "n/a", "na"],
+    ["yes", "y", "true", "yes i am", "yes i do", "yes i have"],
+    ["no", "n", "false", "no i am not", "no i do not", "no i don t"],
     ["mobile", "cell", "cell phone", "mobile phone", "personal mobile", "phone mobile"],
-    ["full time", "full-time", "permanent", "fulltime", "regular", "regular full time", "full time employee"],
+    ["full time", "full-time", "permanent", "fulltime", "regular full time", "full time employee"],
     ["bachelor s degree", "bachelors", "bachelor", "bachelor of engineering", "bachelor of technology", "b.e", "be", "b.e.", "b.tech", "btech",
-     "b tech", "undergraduate", "ug", "graduate", "graduation", "bachelor degree", "engineering degree", "bachelor s", "bachelors degree"],
+     "b tech", "undergraduate", "ug", "bachelor degree", "engineering degree", "bachelor s", "bachelors degree"],
     ["information technology", "it", "b.e. it", "be it", "b.e. information technology", "computer science and information technology"],
     ["bangalore", "bengaluru", "bengaluru karnataka", "bangalore karnataka", "blr"],
     ["mumbai", "bombay", "navi mumbai"],
     ["chhatrapati sambhajinagar", "aurangabad", "sambhajinagar", "aurangabad maharashtra"],
     ["pune", "pimpri chinchwad", "pcmc"],
     ["hyderabad", "secunderabad", "hyd"],
-    ["job portal", "job board", "online job portal", "job site", "jobs portal", "linkedin", "internet", "online", "website",
-     "company website", "career site", "careers page", "other", "job search website", "job website", "social media"],
-    ["fresher", "no experience", "0", "0 years", "0 year", "less than 1 year", "less than 1", "0-1 years", "0 1 years", "less than one year", "student",
-     "recent graduate", "new graduate", "graduate student", "entry level", "entry-level"],
-    ["immediate", "immediately", "0 days", "0", "right away", "asap", "now", "available immediately", "immediate joiner", "less than 15 days"],
-    ["not a protected veteran", "i am not a protected veteran", "no i am not a protected veteran", "i am not a veteran", "not a veteran", "no"],
+    ["job portal", "job board", "online job portal", "job site", "jobs portal", "job search website", "job website", "online job board"],
+    ["company website", "career site", "careers page", "company career site", "company careers page", "company s website", "employer website"],
+    ["fresher", "no experience", "0 years", "0 year", "less than 1 year", "less than 1", "0-1 years", "0 1 years", "less than one year",
+     "recent graduate", "new graduate", "entry level", "entry-level"],
+    ["immediate", "immediately", "0 days", "right away", "asap", "available immediately", "immediate joiner"],
+    ["not a protected veteran", "i am not a protected veteran", "no i am not a protected veteran", "i am not a veteran", "not a veteran"],
     ["prefer not to say", "decline to self identify", "i do not wish to answer", "choose not to disclose", "prefer not to disclose"],
     ["english", "eng"],
     ["linkedin", "linked in", "linkedin.com"],
-    ["asian", "asian indian", "south asian", "asian (indian)", "indian", "asian india"],
+    ["asian", "asian indian", "south asian", "asian (indian)", "asian india"],
     ["general", "gen", "open", "unreserved", "ur", "general category", "open category"],
 ]
 
@@ -92,13 +96,24 @@ def alias_match(value: str, options: list[str]) -> str:
         for o, n in norm.items():
             if n == a:
                 return o
-    # option text that contains the alias as whole words ("India (+91)" holds "india"), longest alias first
+    # option text that contains the alias as whole words ("India (+91)" holds "india"), longest alias first. Exactly ONE row may hold it
+    # (two rows both holding "india" = ambiguous = no answer), and the row must not add a negation the value does not have.
+    # Containment never DROPS words of the value: "Bachelor of Engineering" must not be found through its shorter alias "bachelor" inside
+    # "Bachelor of Arts". Only the value itself, or a LONGER expansion of a short code ("B.E." -> "bachelor of engineering", "KA" -> "karnataka"),
+    # may be looked for inside a row.
+    neg = re.compile(r"(?<![a-z])(not|no|never|do not|don t|decline)(?![a-z])")
+    vt = set(re.findall(r"[a-z0-9]+", v))
     for a in sorted(alts, key=len, reverse=True):
         if a in _STRICT_ONLY or len(a) < 3:
             continue
-        for o, n in norm.items():
-            if re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", n):
-                return o
+        if a != v and not vt <= set(re.findall(r"[a-z0-9]+", a)) and len(v.replace(".", "").replace(" ", "")) > 4:
+            continue
+        hits = [o for o, n in norm.items() if re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", n)
+                and bool(neg.search(n)) == bool(neg.search(v))]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return ""
     return ""
 
 
@@ -149,7 +164,8 @@ def _edu(kind: str) -> Callable[[dict[str, Any], dict[str, Any], str], Any]:
         if kind in ("12", "twelfth"):
             e = find(r"XII|12")
             return e.get("percentage") or ""
-        e = rows[0] if rows else {}
+        k = int(f.get("entry") or 0)   # education block k of a repeated section (the page reader counts them)
+        e = rows[k] if k < len(rows) else ({} if k else (rows[0] if rows else {}))
         if kind == "cgpa":
             return e.get("cgpa") or ""
         if kind == "scale":
@@ -172,6 +188,18 @@ def _age(p: dict[str, Any], f: dict[str, Any], t: str) -> Any:
         return str(today.year - y - ((today.month, today.day) < (m, d)))
     except (KeyError, ValueError):
         return ""
+
+
+_SIGN_SECTION = re.compile(r"self[- ]?identif|signature|sign(ed)? (here|below)|declaration|attest|acknowledg|disclosure|consent|certif|e-?sign", re.I)
+
+
+def _signed_date(p: dict[str, Any], f: dict[str, Any], t: str) -> Any:
+    """The date next to a signature (Workday Self Identify "Name / Date", declarations): TODAY, never the date of birth (Nov 24: the AI's
+    note said "DOB" for this box). A bare "Date" counts only inside a signature-type section; elsewhere it is left to the AI."""
+    label = re.sub(r"[*:\s]+$", "", str(f.get("label") or t)).strip().lower()
+    if label == "date" and not _SIGN_SECTION.search(f"{f.get('section', '')} {f.get('heading', '')}"):
+        return None
+    return _date({"personal": {"date_of_birth": date.today().isoformat()}}, f, t)
 
 
 def _date(p: dict[str, Any], f: dict[str, Any], t: str) -> Any:
@@ -229,6 +257,7 @@ def _no_foreign(fn: Callable[[dict[str, Any], dict[str, Any], str], Any]) -> Cal
 
 
 # --- identity / contact (many wordings per field)
+_r(r"^(today'?\s?s date|current date|date signed|signed date|signature date|date of signature|date of (this )?(application|declaration|signing)|date)\s*\*?$", _signed_date)
 _r(r"\b(first|given|fore) ?name\b|^name \(?first\)?|^preferred (first )?name|^nickname|^name you (go|like to be called) by|^what should we call you", _p("personal", "first_name"))
 _r(r"\bmiddle (name|initial)\b", lambda p, f, t: _middle_initial(p, f, t) if re.search(r"initial", t) else p["personal"].get("middle_name", ""))
 _r(r"\b(last|family|sur) ?name\b|^name \(?last\)?|^second name", _p("personal", "last_name"))
@@ -268,6 +297,12 @@ _r(r"^address (line )?(1|one)\b|^street( address)?$|^address$|^current address|^
 _r(r"^address (line )?(2|two)\b|^apartment|^suite|^landmark", _address_line(2))
 
 # --- work authorization / sponsorship / location preferences
+# "Are you authorized to work ... WITHOUT requiring sponsorship" asks whether he is authorized (Yes); matching "sponsor" first answered No (Nov 20, Cigna).
+# "only temporarily authorized ... anticipate requiring sponsorship" and "will you require sponsorship" stay No (below).
+# Nov 24: "Do you have the RIGHT to work in India without sponsorship?" slipped past the old wording list into the "sponsor -> No" rule below and
+# a wrong "No" was submitted (mock wd_v2). Any "can legally work ... without sponsorship / a visa" question is this question.
+_r(r"\b(authori[sz]ed|eligible|permitted|legally able|entitled|right|permission|allowed|legally|lawfully|able)\b[^?]{0,60}\bwork\b[^?]{0,120}\bwithout\b[^?]{0,50}(sponsor|visa|immigration|work permit)",
+   _no_foreign(_p("job_preferences", "authorized_to_work_in_india", default="Yes")))
 _r(r"(sponsor|visa|work permit|employment pass|h-?1b|immigration)", _no_foreign(_const("No")))
 _r(r"(legally |lawfully )?(authori[sz]ed|eligible|permitted|entitled|allowed|right|legal right) .{0,25}work|work .{0,25}(authori[sz]ation|permit|eligib)|right to work|legally able to work",
    _no_foreign(_p("job_preferences", "authorized_to_work_in_india", default="Yes")))
@@ -290,6 +325,17 @@ _r(r"current (location|city).{0,25}(city|state)|(city|state).{0,10}(and|&).{0,10
 _r(r"current (annual )?(ctc|salary|compensation|package|pay)|present (annual )?(ctc|salary)", lambda p, f, t: "CTC:" + str(p["job_preferences"].get("current_ctc_lpa", "0")))
 _r(r"expected (annual )?(ctc|salary|compensation|package|pay)", lambda p, f, t: "CTC:" + str(p["job_preferences"].get("expected_ctc_lpa", "")))
 _r(r"(current|present) (company|employer|organi[sz]ation)('?s)?( name)?|name of (your )?(current )?(company|employer)", lambda p, f, t: p["job_preferences"].get("current_company") or "Not applicable (fresher)")
+# Workday "Desired Annual Gross / Monthly Gross Salary" blocks (NCR, Nov 24: the AI picked US Dollar, 5000, and a start date in the past)
+_r(r"salary currency|^currency\b|currency of (the )?salary", _const("Indian Rupee"))
+_r(r"desired.{0,40}(annual|monthly).{0,25}gross|annual gross.{0,15}monthly gross|gross (annual|monthly) salary$", _const("Annual"))
+_r(r"(please )?enter (the )?(salary|amount|ctc)( amount)?|salary amount|amount of (salary|ctc)", lambda p, f, t: str(int(float(p["job_preferences"].get("expected_ctc_lpa") or 4) * 100000)))
+# "When are you available to start?" (Genpact on Indeed, Nov 27: no rule matched and the AI typed 01/01/2026, a past date): a date box gets
+# a real future date, a text box the notice period ("Immediate").
+_r(r"when (are|will|would) you (be )?available|available to (start|begin|join|commence)|availability to start",
+   lambda p, f, t: (date.today() + timedelta(days=14)).isoformat() if str(f.get("type") or "").lower() == "date"
+   else p["job_preferences"].get("notice_period") or "Immediate")
+_r(r"when would you be able to start|able to start (employment|work|working)|start employment|earliest.{0,15}start|available start date|start date",
+   lambda p, f, t: (date.today() + timedelta(days=14)).isoformat())
 # --- job situation
 _r(r"notice period|joining time|how (soon|quickly|fast) can you join|when can you (join|start)|earliest (start|joining|date)|availability to join|available to join|time to join|joining (date|availability)|date of joining|(start|available) (date|from)",
    _p("job_preferences", "notice_period", default="Immediate"))
@@ -327,7 +373,7 @@ _r(r"(college|university|institute|institution|school) (name|attended)|^(college
    _edu("institution"))
 _r(r"(year of|graduation|passing|passout|pass out|completion|degree completion|graduating|end) (year|date)|year of (passing|graduation|passout|completion)|when (did|will) you graduate|graduat(ed|ing|ion) in|batch( year)?$|^batch\b(?! size)|expected graduation|passing out",
    _p("job_preferences", "graduation_year", default="2026"))
-_r(r"(start|joining|admission|enrol?lment|from) (year|date)\b.*(degree|college|graduation|education)|(degree|college|graduation|education).*(start|from) (year|date)", _const("2022"))
+_r(r"(start|joining|admission|enrol?lment|from) (year|date)\b.*(degree|college|graduation|education)|(degree|college|graduation|education).*(start|from) (year|date)", _edu("start_year"))
 _r(r"\b(10th|tenth|ssc|x )\b.*(percent|%|marks|score|cgpa)|(percent|%|marks|score|cgpa).*\b(10th|tenth|ssc|std x)\b|class 10|class x\b|matric", _edu("10"))
 _r(r"\b(12th|twelfth|hsc|xii|intermediate|higher secondary)\b.*(percent|%|marks|score|cgpa)|(percent|%|marks|score|cgpa).*\b(12th|twelfth|hsc|xii|intermediate)\b|class 12|class xii|plus two|\+2", _edu("12"))
 _r(r"\b(cgpa|gpa|cpi|spi|grade point)\b(?!.*(scale|out of|maximum|max))|graduation (cgpa|gpa)|degree (cgpa|gpa)|current (cgpa|gpa)|aggregate cgpa", _edu("cgpa"))
@@ -341,11 +387,16 @@ REVIEW_ONLY_EMPTY = True  # rules that return "" are for review (the user's own 
 
 # Work-experience blocks (Taleo: "Employer . Required", "Job Title", "Current/Ending Salary"): the most recent job from the resume (profile.experience)
 def _exp(key):
-    return lambda p, f, t: (p.get("experience") or [{}])[0].get(key, "")
+    """Work-history block k (field["block"], counted by the page reader) -> profile.experience[k]; a block with no profile entry = no answer."""
+    def get(p, f, t):
+        rows = p.get("experience") or []
+        k = int(f.get("entry") or 0)
+        return (rows[k] if k < len(rows) else {}).get(key, "")
+    return get
 
 
 _r(r"^(employer|employer name|company|company name|organi[sz]ation|organi[sz]ation name)( \.? ?required)?$", _exp("employer"))
-_r(r"^(job )?title( \.? ?required)?$|^(position|designation|role)( held)?( \.? ?required)?$|^job title", _exp("title"))
+_r(r"^(job )?title( \.? ?required)?$|^(position|designation|role)( held)?( \.? ?required)?$|^job title\b", _exp("title"))
 _r(r"(current|ending|last)[ /]+(ending[ /]+)?(salary|ctc|pay|compensation)", lambda p, f, t: "CTC:" + str(p["job_preferences"].get("current_ctc_lpa", "0")))
 
 
@@ -371,6 +422,11 @@ def _date_by_name(field: dict[str, Any], profile: dict[str, Any]) -> tuple[str, 
     return val, False
 
 
+_THIRD_PARTY = re.compile(r"\b(references?|referee|referrer|referred by|emergency|father|mother|parent|spouse|guardian|husband|wife|manager|"
+                          r"supervisor|recruiter|nominee|friend|relative|sibling|brother|sister|hr contact|reporting to|hiring manager)\b")
+_IDENTITY = re.compile(r"\b(name|e-?mail|mail id|phone|mobile|contact|number|whatsapp|linked ?in|address|city|occupation|relationship)\b")
+
+
 def bank_answer(field: dict[str, Any], profile: dict[str, Any]) -> tuple[str, bool] | None:
     """(value, needs_review) for a standard question, or None when the bank has no rule. Value "" = known question, no answer on file."""
     ftype = field.get("type")
@@ -382,6 +438,10 @@ def bank_answer(field: dict[str, Any], profile: dict[str, Any]) -> tuple[str, bo
     label = _n(field.get("label") or "")
     if not label or len(label) > 420:
         return None
+    # A question about SOMEONE ELSE ("Reference's phone", "Father's name", "Emergency contact email", "Manager's name") is never answered with
+    # the candidate's own details: known question, no answer on file (an optional field stays empty, a required one goes to the owner).
+    if _THIRD_PARTY.search(label) and _IDENTITY.search(label):
+        return ("", True)
     # an essay box is a real question for the AI, except short identity labels
     if ftype == "textarea" and len(label.split()) > 4 and len(label) > 130:
         return None

@@ -53,3 +53,12 @@ cloud/src/config.json
 # Personal working notes
 CLAUDE.md
 cloud/.dev.vars
+
+linkedin_profile/
+
+# Local copies and scratch output (data, old code; history is in git)
+backup/
+run_*.txt
+run_*.err
+logs_*.txt
+*.backup-*.json

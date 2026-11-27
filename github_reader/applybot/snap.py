@@ -39,25 +39,41 @@ JS = r"""
   const own = (l) => { const c = l.cloneNode(true); c.querySelectorAll('select,option,textarea,input,button,[role=listbox],ul').forEach((x) => x.remove()); return txt(c); };
   const CTRL = 'input:not([type=hidden]),textarea,select,[role=combobox],button[aria-haspopup]';
   const before = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);   // a is before b
-  const labelOf = (el) => {
+  // A radio's OWN label ("Yes" / "No"): its <label for>, wrapping label, aria-label, else the text next to it. NOT the question block's label
+  // (Workday: a two-radio formField made labelOf() return the question for both options -> options were [question, question], "No" could never be chosen).
+  const optLabel = (el) => {
+    const o = [];
+    if (el.id) q('label[for="' + CSS.escape(el.id) + '"]').forEach((l) => o.push(own(l)));
+    const w = el.closest('label'); if (w) o.push(own(w));
+    const al = el.getAttribute('aria-label'); if (al && al.replace(/required|\*/ig, '').trim()) o.push(al);
+    let sib = el.nextElementSibling; if (sib && !sib.querySelector(CTRL) && own(sib) && own(sib).length < 80) o.push(own(sib));
+    const par = el.parentElement && el.parentElement.parentElement; if (par) { const l2 = q('label', par).find((x) => !x.contains(el) && !x.querySelector(CTRL) && own(x) && own(x).length < 80); if (l2) o.push(own(l2)); }
+    return (o.find((x) => x && x.trim()) || '').trim();
+  };
+  let LSRC = '';
+  const labelOf = (el) => { LSRC = ''; const r0 = labelOf0(el); return r0; };
+  const labelOf0 = (el) => {
     const out = [];
+    const mark = (src) => { if (out.some(Boolean) && !LSRC) LSRC = src; };
     // Workday: every question sits in its own formField block that holds the question text. A dropdown button's aria-label is only its CURRENT VALUE
     // + "Required" (" Accenture Required", " 11-15 Required"), never the question (CBA, Nov 19: the AI answered "10-15 years", "Accenture").
     const ffb = el.closest('[data-automation-id^=formField]');
     if (ffb && q(CTRL, ffb).length <= 2) {
       const l = q('label,legend,[data-automation-id*=label i]', ffb).filter((x) => !x.contains(el) && !x.querySelector(CTRL) && own(x))[0];
       if (l) out.push(own(l));
+      mark('portal');
     }
-    const al = el.getAttribute('aria-label'); if (!out.some(Boolean) && !el.matches('button[aria-haspopup]') && al && al.replace(/select one|required|\\*/ig, '').trim().length > 2) out.push(al);
     const lb = el.getAttribute('aria-labelledby');
-    if (lb) lb.split(/\s+/).forEach((i) => { const x = document.getElementById(i); if (x) out.push(own(x)); });
-    if (el.id) q('label[for="' + CSS.escape(el.id) + '"]').forEach((l) => out.push(own(l)));
-    const wrap = el.closest('label'); if (wrap) out.push(own(wrap));
+    if (!out.some(Boolean) && lb) { const t = lb.split(/\s+/).map((i) => { const x = document.getElementById(i); return x ? own(x) : ''; }).filter(Boolean).join(' '); if (t) out.push(t); mark('labelledby'); }
+    const al = el.getAttribute('aria-label'); if (!out.some(Boolean) && !el.matches('button[aria-haspopup]') && al && al.replace(/select one|required|\\*/ig, '').trim().length > 2) { out.push(al); mark('aria-label'); }
+    if (!out.some(Boolean) && el.id) { q('label[for="' + CSS.escape(el.id) + '"]').forEach((l) => out.push(own(l))); mark('label'); }
+    const wrap = el.closest('label'); if (!out.some(Boolean) && wrap) { out.push(own(wrap)); mark('label'); }
     if (!out.some(Boolean)) {   // a label / short text right before the control (siblings)
       let sib = el.previousElementSibling;
       for (let i = 0; i < 2 && sib && !out.some(Boolean); i++, sib = sib.previousElementSibling) {
         if (!sib.querySelector(CTRL) && own(sib) && own(sib).length < 120) out.push(own(sib));
       }
+      mark('sibling');
     }
     if (!out.some(Boolean)) {   // nearest group label / the closest label or text BEFORE the control
       const fs = el.closest('fieldset'); if (fs) { const lg = fs.querySelector('legend'); if (lg) out.push(txt(lg)); }
@@ -67,8 +83,35 @@ JS = r"""
         const ls = q('label,legend,[class*=label i],[data-automation-id*=label i]', up).filter((l) => !l.contains(el) && !l.querySelector(CTRL) && before(l, el) && own(l) && own(l).length < 200);
         if (ls.length) out.push(own(ls[ls.length - 1]));
       }
+      mark('group');
     }
-    if (!out.some(Boolean) && el.placeholder) out.push(el.placeholder);
+    if (!out.some(Boolean) && el.getAttribute('title')) { out.push(el.getAttribute('title')); mark('title'); }
+    if (!out.some(Boolean) && el.placeholder) { out.push(el.placeholder); mark('placeholder'); }
+    if (!out.some(Boolean)) {   // GEOMETRY: the closest short text right above (or left of) the control (custom web components keep the label in a separate cell)
+      const r = el.getBoundingClientRect(); let best = '', bd = 1e9, up = el.parentElement;
+      for (let i = 0; i < 6 && up && !best; i++, up = up.parentElement) {
+        for (const c of up.querySelectorAll('label,legend,span,div,p,strong,b,h3,h4,td,th,dt')) {
+          if (c.contains(el) || el.contains(c) || c.querySelector(CTRL) || c.closest('button,option,a,[role=listbox],[role=alert],[class*=error i]')) continue;
+          const t = own(c); if (t.length < 2 || t.length > 80 || /^(required|optional|clear|-?none-?|select( one)?|\*)$/i.test(t)) continue;
+          const b2 = c.getBoundingClientRect(); if (b2.width < 2 || b2.height < 2) continue;
+          const above = b2.bottom <= r.top + 6 && r.top - b2.bottom < 70 && b2.left < r.right && b2.right > r.left;
+          const left = b2.right <= r.left + 6 && r.left - b2.right < 260 && b2.top < r.bottom && b2.bottom > r.top;
+          if (!above && !left) continue;
+          const d = above ? (r.top - b2.bottom) + Math.abs(b2.left - r.left) * 0.2 : (r.left - b2.right) + 30;
+          if (d < bd) { bd = d; best = t; }
+        }
+      }
+      if (best) { out.push(best.replace(/[ ]*[*:][ ]*$/, '')); mark('geometry'); }
+    }
+    if (!out.some(Boolean)) {   // last resort: a test-id style attribute on the control or its wrappers ("manual_Last_Name" -> "Last Name")
+      let n = el;
+      for (let i = 0; i < 4 && n && !out.some(Boolean); i++, n = n.parentElement) {
+        for (const at of ['data-zcqa', 'data-testid', 'data-qa', 'data-test', 'data-field', 'data-name']) {
+          const v = n.getAttribute && n.getAttribute(at);
+          if (v && /[A-Za-z]{3}/.test(v)) { out.push(v.replace(/^(manual|field|input|rec)[_-]/i, '').replace(/[_-]+/g, ' ').trim()); mark('testid'); break; }
+        }
+      }
+    }
     return out.filter(Boolean)[0] || '';
   };
   const groupLabel = (el) => {
@@ -129,6 +172,8 @@ JS = r"""
     return [...new Set(out)].join(' | ').slice(0, 300);
   };
   const needsStar = (s) => /\*\s*$|\(required\)|\brequired\b/i.test(s || '');
+  const HEADS = q('h1,h2,h3,h4,h5,legend,[role=heading],[data-automation-id*=Heading i],[class*=section-title i],[class*=sectionTitle i]').filter((h) => inRoot(h) && vis(h) && txt(h).length > 1 && txt(h).length < 90);
+  const sectionOf = (el) => { let best = ''; for (const h of HEADS) { if (h.contains(el)) continue; if (before(h, el)) best = txt(h); } return best; };
 
   const fields = [];
   const seenRadio = new Set();
@@ -164,7 +209,8 @@ JS = r"""
       const yr = el.closest('[data-automation-id*=dateInputWrapper],[data-automation-id*=formField]');
       el.__wdvalue = yr ? [...yr.querySelectorAll('input[role=spinbutton]')].map((i) => i.value || '').join('/').replace(/^\/+|\/+$/g, '') : '';
     }
-    const f = { frame: frameNo, kind, label: label.slice(0, 240), name: el.getAttribute('name') || el.id || '', placeholder: (el.getAttribute('placeholder') || '').slice(0, 80),
+    const lsrc = kind === 'radio' ? (label ? 'group' : '') : LSRC;
+    const f = { frame: frameNo, kind, label: label.slice(0, 240), lsrc, section: sectionOf(el).slice(0, 80), name: el.getAttribute('name') || el.id || '', placeholder: (el.getAttribute('placeholder') || '').slice(0, 80),
                 autocomplete: ac, maxlength: el.maxLength > 0 ? el.maxLength : 0, required: !!(el.required || el.getAttribute('aria-required') === 'true' || needsStar(label)),
                 invalid: el.getAttribute('aria-invalid') === 'true' || (el.validity && !el.validity.valid && el.value !== ''), error: errOf(el),
                 htype: type, hint: hintOf(el), inputmode: (el.getAttribute('inputmode') || '').toLowerCase(), pattern: (el.getAttribute('pattern') || '').slice(0, 120),
@@ -172,9 +218,9 @@ JS = r"""
                 readonly: !!el.readOnly, disabled: !!el.disabled, title: (el.getAttribute('title') || '').slice(0, 120), validation: (el.validationMessage || '').slice(0, 160) };
     if (kind === 'radio') {
       const key = (el.name || '') + '|' + (groupLabel(el) || '');
-      if (el.name && seenRadio.has(key)) { const g = fields.find((x) => x._key === key); if (g) { g.options.push(labelOf(el) || txt(el.parentElement)); g.opt_ids.push(stamp(el)); if (el.checked || el.getAttribute('aria-checked') === 'true') g.value = labelOf(el) || txt(el.parentElement); } return; }
+      if (el.name && seenRadio.has(key)) { const g = fields.find((x) => x._key === key); if (g) { g.options.push(optLabel(el) || labelOf(el) || txt(el.parentElement)); g.opt_ids.push(stamp(el)); if (el.checked || el.getAttribute('aria-checked') === 'true') g.value = optLabel(el) || labelOf(el) || txt(el.parentElement); } return; }
       seenRadio.add(key); f._key = key;
-      f.options = [labelOf(el) || txt(el.parentElement)]; f.opt_ids = [stamp(el)];
+      f.options = [optLabel(el) || labelOf(el) || txt(el.parentElement)]; f.opt_ids = [stamp(el)];
       f.value = (el.checked || el.getAttribute('aria-checked') === 'true') ? f.options[0] : '';
       f.id = f.opt_ids[0];
     } else {
@@ -189,6 +235,9 @@ JS = r"""
           for (let i = 0; i < 5 && up && !f.value; i++, up = up.parentElement) {
             const sv = up.querySelector('[class*=single-value i],[class*=singleValue i],[class*=multi-value__label i],[class*=selected-value i],[class*=SelectedValue i]');
             if (sv && txt(sv) && !/^(select|choose)/i.test(txt(sv))) f.value = txt(sv);
+            // chip / pill selections (Workday selectedItem, MUI / generic chips): what the control HOLDS is the text of its chips. Without this a chosen
+            // value looked like an empty field, so the agent kept re-typing it (and finally accepted whatever row was first)
+            if (!f.value) { const chips = Array.from(up.querySelectorAll('[data-automation-id=selectedItem],[class*=chip i],[class*=pill i],[class*=token i]')).map(txt).filter((x) => x && x.length < 200 && !/^(select|choose|search)/i.test(x)); if (chips.length) f.value = chips.join('; '); }
             if (q(CTRL, up).filter((c) => c !== el && !el.contains(c)).length > 2) break;
           }
         } }
@@ -244,7 +293,7 @@ def snapshot(page) -> dict:
                 if not el.is_visible():
                     continue
             s = fr.evaluate(JS, i)
-            if i == 0 or s["fields"] or s["buttons"]:
+            if i == 0 or s["fields"] or s["buttons"] or len((s.get("text") or "").strip()) > 15:   # a frame with only TEXT matters too: an embedded form's "Application submitted" 
                 snaps.append((fr, s))
         except Exception:  # noqa: BLE001 - a frame that navigated away
             continue
@@ -256,12 +305,41 @@ def snapshot(page) -> dict:
         out["buttons"] = out["buttons"] + s["buttons"]
         out["errors"] = out["errors"] + s["errors"]
         out["text"] = (out["text"] + " " + s["text"])[:5000]
+        out["headings"] = list(out.get("headings") or []) + list(s.get("headings") or [])
         out["captcha"] = out["captcha"] or s["captcha"]
         out["dialog"] = out["dialog"] or s["dialog"]
     from urllib.parse import urlparse
     out["host"] = (urlparse(out["url"]).hostname or "").removeprefix("www.")
     out["fp_page"] = page
+    annotate(out["fields"])
     return out
+
+
+# How sure are we that a field's question was read right? (the label source, best first). "none" = nothing but an id / test attribute:
+# such a field is never filled (a value would be a positional guess: Jansoft Zoho, Nov 23).
+_CONF = {"portal": "high", "labelledby": "high", "aria-label": "high", "label": "high", "group": "medium", "sibling": "medium",
+         "title": "medium", "placeholder": "low", "geometry": "low", "testid": "none"}
+
+
+def annotate(fields: list[dict]) -> None:
+    """q_conf per field, and `entry` = the index of this field among same-named fields of the same section (the 2nd "Company" box in Work
+    Experience is entry 1 = the profile's second job). Also marks native selects as complete option lists."""
+    import re as _re
+
+    seen: dict[tuple, int] = {}
+    for f in fields:
+        if f.get("kind") == "radio":
+            f["q_conf"] = "high" if (f.get("label") or "").strip() else "none"
+        elif f.get("kind") == "file":
+            f["q_conf"] = "high"
+        else:
+            f["q_conf"] = _CONF.get(f.get("lsrc") or "", "none" if not (f.get("label") or "").strip() else "medium")
+        base = _re.sub(r"[\s#\d]+$", "", (f.get("section") or "").lower()).strip()
+        key = (base, _re.sub(r"[^a-z]", "", (f.get("label") or "").lower())[:40], f.get("kind"))
+        f["entry"] = seen.get(key, 0)
+        seen[key] = f["entry"] + 1
+        if f.get("kind") == "select":
+            f["options_complete"] = True
 
 
 def locate(snap: dict, ident: str):

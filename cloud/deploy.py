@@ -175,7 +175,7 @@ def seed_sql() -> str:
     return "\n".join(lines) + "\n"
 
 
-BOT_COMMANDS = [("dashboard", "Today: jobs applied, priority applied, alerts"), ("jobs", "Newest jobs you haven't marked"),("easy", "Easy Apply jobs (for the phone)"),
+BOT_COMMANDS = [("priority", "Priority jobs you haven't seen or applied to"), ("dashboard", "Today: jobs applied, priority applied, alerts"), ("jobs", "Newest jobs you haven't marked"),("easy", "Easy Apply jobs (for the phone)"),
                 ("site", "Company-site jobs (for the laptop)"), ("status", "Pipeline status: sources, stages, alerts"),
                 ("laptopoff", "Hand everything to the cloud now"), ("stop", "Pause alerts"),
                 ("resume", "Turn alerts back on"), ("help", "All commands")]
@@ -223,7 +223,12 @@ def main_() -> None:
     chat = str(users.prefs().get("telegram_chat_id") or "")
     if not only_config:
         print("4/6 Storing your keys as encrypted Worker secrets")
-        values = {"GROQ_KEYS": users.key("GROQ_API_KEY"), "TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat,
+        groq_all = [k.strip() for k in re.split(r"[,\s]+", users.key("GROQ_API_KEY") or "") if k.strip()]
+        from fresherpilot.jobs.llm_filter import laptop_key_numbers
+
+        mine = laptop_key_numbers(len(groq_all))   # FP_GROQ_LAPTOP_KEYS: those keys are the laptop's (applying); the cloud gets the others
+        cloud_keys = [k for i, k in enumerate(groq_all, 1) if i not in mine] or groq_all
+        values = {"GROQ_KEYS": ",".join(cloud_keys), "TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat,
                   "APIFY_TOKEN": users.key("APIFY_API_KEY"), "CLOUD_SECRET": secret,
                   "NVIDIA_KEYS": users.key("NVIDIA_API_KEY")}  # AI fallback after Groq (optional)
         missing = [k for k, v in values.items() if not v and k not in ("APIFY_TOKEN", "NVIDIA_KEYS")]

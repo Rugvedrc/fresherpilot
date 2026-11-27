@@ -306,7 +306,7 @@ def email_configured() -> bool:
 
 
 def send_emails(job: dict[str, Any], uid: str, items: list[dict[str, str]], subject_tpl: str, body_tpl: str,
-                attach_resume: bool = True) -> list[dict[str, Any]]:
+                attach_resume: bool = True, resume_file: str = "") -> list[dict[str, Any]]:
     """Send one email per recipient (never CC'd together). items: [{"to":..., "name":...}]."""
     if not email_configured():
         raise RuntimeError("Gmail isn't set up: add GMAIL_APP_PASSWORD to .env (see the README).")
@@ -318,6 +318,10 @@ def send_emails(job: dict[str, Any], uid: str, items: list[dict[str, str]], subj
     profile = applicant.load_profile()
     my_name = " ".join(x for x in [profile["personal"].get("first_name"), profile["personal"].get("last_name")] if x)
     resume = applicant.resume_path(profile) if attach_resume else None
+    if attach_resume and resume_file:   # the job's tailored resume (same file name as the master), when the switch is on
+        from pathlib import Path as _P
+        if _P(resume_file).exists():
+            resume = _P(resume_file)
     pdf = resume.read_bytes() if resume and resume.exists() else None
     company, role = contacts.resolve_company(job) or job.get("company", ""), job.get("title", "")
     results = []

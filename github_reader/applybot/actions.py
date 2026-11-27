@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
+from . import choose
 from .answerbank import alias_match
 from .snap import locate
 
@@ -12,7 +14,7 @@ OPTION_SEL = ("[role=option], [role=listbox] li, ul[role=listbox] > *, [data-aut
 
 
 def _norm(t: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%@ ]+", " ", (t or "").lower())).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%@ ]+", " ", unicodedata.normalize('NFKD', (t or "")).encode('ascii', 'ignore').decode().lower())).strip()
 
 
 def _scroll(loc) -> None:
@@ -123,6 +125,13 @@ def set_text(page, loc, value: str) -> bool:
 
 def set_select(page, loc, value: str) -> bool:
     _scroll(loc)
+    try:   # options filled in by script a moment after the page (phone country codes, dependent lists): only the placeholder is there at first
+        for _ in range(16):
+            if (loc.evaluate("e => Array.from(e.options).filter(o => o.value !== '' && !/^(select|choose|please)/i.test(o.textContent.trim())).length") or 0) > 0:
+                break
+            page.wait_for_timeout(250)
+    except Exception:  # noqa: BLE001
+        pass
     for kw in ({"label": value}, {"value": value}):
         try:
             loc.select_option(timeout=3000, **kw)
@@ -258,8 +267,27 @@ def visible_options(page, near=None) -> list[tuple[Any, str]]:
         return []
 
 
+LAST_READ_COMPLETE = False   # did the last read_combo_options see the WHOLE list? (no scrolling left, aria-setsize matched)
+
+
+def _list_complete(page, n: int) -> bool:
+    """The open list shows every row: its scroll box has nothing hidden and no aria-setsize says there are more. A long / virtualized list that
+    renders only some rows is PARTIAL: its first rows are not 'the options' (Nov 24 audit: 8 of 200+ countries were taken as the whole list)."""
+    try:
+        return bool(page.evaluate("""(n) => { const l = [...document.querySelectorAll('[role=listbox],ul[class*=option i],[class*=menu-list i],[data-automation-id=activeListContainer]')]
+            .filter(e => { const r = e.getBoundingClientRect(); return r.width > 3 && r.height > 3; }).pop(); if (!l) return false;
+            if (l.scrollHeight > l.clientHeight + 2) return false;
+            const o = l.querySelector('[aria-setsize]'); if (o && +o.getAttribute('aria-setsize') > n) return false;
+            return true; }""", n))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def read_combo_options(page, loc) -> list[str]:
-    """Open a custom dropdown, read its options, close it (so the answer can be matched to a real option)."""
+    """Open a custom dropdown, read its options, close it (so the answer can be matched to a real option). LAST_READ_COMPLETE says whether
+    the list was read completely."""
+    global LAST_READ_COMPLETE
+    LAST_READ_COMPLETE = False
     try:
         close_open_lists(page)
         click(page, loc)
@@ -268,12 +296,13 @@ def read_combo_options(page, loc) -> list[str]:
             opts = visible_options(page, loc)
             if opts:
                 texts = list(dict.fromkeys(t for _, t in opts))[:120]
+                LAST_READ_COMPLETE = len(texts) < 120 and _list_complete(page, len(texts))
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(120)
                 if visible_options(page, loc):   # Escape did not close it (toggle-style dropdown): click the control again
                     click(page, loc)
                     page.wait_for_timeout(150)
-                return [t for t in texts if not re.match(r"^(select|choose|please|no results|loading)", t, re.I)]
+                return [t for t in texts if not re.match(r"^(select|choose|please|no (results|items|data|options)|nothing found|loading)", t, re.I)]
         page.keyboard.press("Escape")
     except Exception:  # noqa: BLE001
         pass
@@ -296,13 +325,15 @@ def pick_in_scrolling_list(page, loc, names: list[str]) -> bool:
     click(page, loc)
     page.wait_for_timeout(350)
     for name in names:
+        if over_budget():
+            break
         # brackets that carry a NAME are part of the answer: "Citizen (India)" is not "Citizen (Finland)" (Nov 18, Micron: comparing with the
         # brackets stripped matched the first "Citizen" row = Finland)
         keep = bool(re.search(r"\([^)]*[A-Za-z]{3,}[^)]*\)", name))
         target = re.sub(r"[^a-z0-9]+", " ", (name if keep else re.sub(r"\(.*\)", "", name)).lower()).strip()
         if len(target) < 3:
             continue
-        found = page.evaluate("""async ([b, target, keep]) => {
+        found = page.evaluate(r"""async ([b, target, keep]) => {
             const norm = (t) => (t || '').toLowerCase().replace(keep ? /[()]/g : /\([^)]*\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
             const lists = Array.from(document.querySelectorAll('ul[role=listbox]')).filter(u => { const q = u.getBoundingClientRect();
                 return q.height > 20 && q.bottom > 0 && q.top < innerHeight && q.top > b.y - 480 && q.top < b.y + b.height + 480; });
@@ -311,7 +342,7 @@ def pick_in_scrolling_list(page, loc, names: list[str]) -> bool:
             ul.scrollTop = 0; await new Promise(r => setTimeout(r, 60));
             for (let i = 0; i < 120; i++) {
                 const hit = Array.from(ul.querySelectorAll('li[role=option]')).find(li => norm(li.innerText) === target);
-                if (hit) { const tgt = hit.querySelector('button, [role=button]') || hit; tgt.setAttribute('data-fp-pick', '1'); tgt.scrollIntoView({block: 'center'}); return 'ok'; }
+                if (hit) { hit.scrollIntoView({block: 'center'}); await new Promise(r => setTimeout(r, 120)); return 'ok'; }
                 const before = ul.scrollTop; ul.scrollTop += 140; await new Promise(r => setTimeout(r, 40));
                 if (ul.scrollTop === before) break;
             }
@@ -319,16 +350,16 @@ def pick_in_scrolling_list(page, loc, names: list[str]) -> bool:
         global LAST_COMBO
         LAST_COMBO = f"scroll-pick '{name[:20]}': {found}"
         if found == "ok":
+            # the row is found AGAIN by its text right now (virtualized lists recycle their rows while they scroll: a node stamped earlier is gone)
             try:
-                page.locator('[data-fp-pick="1"]').first.click(timeout=2500)
+                row = page.locator("ul[role=listbox] li[role=option]").filter(has_text=re.compile(r"^\s*" + re.escape(name.strip()) + r"\s*$", re.I)).first
+                if not row.count():
+                    row = page.locator("ul[role=listbox] li[role=option]").filter(has_text=name.strip()).first
+                inner = row.locator("button, [role=button]").first
+                (inner if inner.count() else row).click(timeout=2500)
             except Exception:  # noqa: BLE001
                 try:
-                    page.locator('[data-fp-pick="1"]').first.evaluate("e => e.click()")
-                except Exception:  # noqa: BLE001
-                    pass
-            finally:
-                try:
-                    page.evaluate("document.querySelectorAll('[data-fp-pick]').forEach(e => e.removeAttribute('data-fp-pick'))")
+                    page.locator("ul[role=listbox] li[role=option]").filter(has_text=name.strip()).first.evaluate("e => e.click()")
                 except Exception:  # noqa: BLE001
                     pass
             page.wait_for_timeout(250)
@@ -351,16 +382,15 @@ def pick_in_scrolling_list(page, loc, names: list[str]) -> bool:
     return False
 
 
-def _popup_closed(page) -> bool:
+def _popup_closed(page, loc=None) -> bool:
     page.wait_for_timeout(200)
     return not visible_options(page, loc)
 
 
 def unique_overlap(texts: list[str], value: str) -> str:
-    """The ONE option sharing a distinctive word with value (Race 'Asian (Indian)' -> 'Indian (India)'); "" when none or several."""
-    toks = {w for w in re.findall(r"[a-z]{4,}", value.lower()) if w not in GENERIC_WORDS}
-    rel = sorted({t for t in texts if toks & set(re.findall(r"[a-z]{4,}", t.lower())) and not re.search(r"\b(not|do not|don't|decline|prefer not)\b", t, re.I)})
-    return rel[0] if len(rel) == 1 else ""
+    """The ONE option that means value, through the single strict matcher (choose.match_option); "" when none or several (Nov 24 audit:
+    a one-shared-word rule took 'Indian (India)' for any 'Asian (Indian)' and similar near misses)."""
+    return choose.match_option(value, texts)
 
 
 def _own_text(loc) -> str:
@@ -374,23 +404,53 @@ def _own_text(loc) -> str:
 GENERIC_WORDS = {"citizen", "non", "status", "please", "select", "other", "others", "none", "yes", "prefer", "decline", "identify", "wish", "answer"}
 
 
+PLACE_ALIASES = [   # (new / local name, name a list is likely to use): Indian places were renamed, lists keep the old names
+    ("chhatrapati sambhajinagar", "aurangabad"), ("chh. sambhajinagar", "aurangabad"), ("sambhajinagar", "aurangabad"), ("dharashiv", "osmanabad"),
+    ("ahilyanagar", "ahmednagar"), ("bengaluru", "bangalore"), ("bangalore", "bengaluru"), ("mumbai", "bombay"), ("pune", "poona"),
+    ("gurugram", "gurgaon"), ("kolkata", "calcutta"), ("chennai", "madras"), ("kochi", "cochin"), ("mysuru", "mysore"), ("prayagraj", "allahabad"),
+    ("vadodara", "baroda"), ("thiruvananthapuram", "trivandrum"), ("puducherry", "pondicherry"), ("hubballi", "hubli"), ("belagavi", "belgaum"),
+    ("kalaburagi", "gulbarga"), ("shivamogga", "shimoga"), ("tumakuru", "tumkur"), ("vijayapura", "bijapur"), ("varanasi", "benares"),
+    ("odisha", "orissa"), ("uttarakhand", "uttaranchal"), ("b.e.", "bachelor of engineering"), ("b.tech", "bachelor of technology"),
+]
+
+
+def value_variants(value: str) -> list[str]:
+    """The wanted value first, then equivalents a list may use instead: renamed places (Chhatrapati Sambhajinagar -> Aurangabad), the text without
+    its trailing ', city' / bracket, and a shorter form. Used wherever an exact row is missing: never retry the same text, try the next variant."""
+    v = re.sub(r"\s+", " ", str(value or "")).strip()
+    out: list[str] = [v] if v else []
+
+    def add(x: str) -> None:
+        x = re.sub(r"\s+", " ", x).strip(" ,;-")
+        if x and x.lower() not in {o.lower() for o in out}:
+            out.append(x)
+
+    def aliased(x: str) -> str:
+        low = x
+        for a, b in PLACE_ALIASES:
+            if a in low.lower():   # the FIRST matching alias only (the table holds both directions: applying two would undo the first)
+                return re.sub(re.escape(a), b.title() if b.islower() else b, low, flags=re.I)
+        return low
+
+    add(aliased(v))
+    nobr = re.sub(r"\([^)]*\)", " ", v)
+    add(nobr)
+    if "," in v:
+        add(v.split(",")[0])                      # "Government Engineering College, Chhatrapati Sambhajinagar" -> the college
+        add(aliased(v.split(",")[0] + " " + v.split(",")[-1]))
+        add(re.sub(r",[^,]*$", "", v))
+    # No "first 2-3 words" forms (Nov 24 audit: "Bachelor of" picked "Bachelor of Arts" for Bachelor of Engineering). Shorter SEARCH text for
+    # a typeahead is choose.queries_for's job; a row is only accepted when it holds every distinctive word of a real form of the value.
+    return out[:8]
+
+
+_OTHER_ROWS = ["Other", "Others", "Not Listed", "Not listed", "Not Applicable", "None of the above"]
+
+
 def best_option(texts: list[str], v: str) -> str:
-    """The option that MEANS v, best match first: identical, then starts with it ("India +91"), then contains it as a whole word, then any substring.
-    (First-substring picked 'British Indian Ocean Territory' for 'India'.)"""
-    nv = _norm(v)
-    if not nv:
-        return ""
-    norm = [(t, _norm(re.sub(r"\(.*?\)", " ", t))) for t in texts]
-    for t, n in norm:
-        if n == nv or _norm(t) == nv:
-            return t
-    for t, n in norm:
-        if n.startswith(nv + " ") or n.startswith(nv):
-            return t
-    for t, n in norm:
-        if re.search(rf"(?<![a-z0-9]){re.escape(nv)}(?![a-z0-9])", n):
-            return t
-    return next((t for t, n in norm if nv in n), "")
+    """The option that MEANS v (choose.match_option: exact / yes-no / range / alias / every distinctive word in exactly ONE row).
+    Prefix and substring matches are gone: 'India' picked 'Indiana', 'IT' picked 'Digital Marketing' (Nov 24 audit)."""
+    return choose.match_option(v, texts)
 
 
 def _wd_multi(loc) -> bool:
@@ -412,17 +472,146 @@ def _wd_selected(loc) -> bool:
 _WD_SOURCE_FALLBACKS = ["LinkedIn", "Job Board", "Job Site", "Career Site", "Company Website", "Corporate Website", "Website", "Internet", "Other"]
 
 
+def _wd_question(loc) -> str:
+    """The question text of the Workday form block this control sits in ("How Did You Hear About Us?", "Skills"...)."""
+    try:
+        return loc.evaluate("""e => { const b = e.closest('[data-automation-id^=formField]'); const l = b && b.querySelector('label,legend,[data-automation-id*=label i]'); return (l && l.innerText || '').trim(); }""") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+_SOURCE_Q = re.compile(r"hear about|how did you|source|referr|found (us|this)", re.I)
+
+
 def set_workday_multiselect(page, loc, value: str, alts: list[str] | None = None) -> bool:
-    """Workday's search-style multiselect ("How Did You Hear About Us?", skills, schools): type a word, press ENTER (the list
-    is only searched then), click the matching row (categories open a second list: up to 3 levels), and only call it done when
-    the field shows a selected pill. Tries the wanted wording, then generic ones (Nov 18: typing without Enter showed 0 options)."""
-    global LAST_COMBO
-    seen: set[str] = set()
-    words = [w for w in ([value] + list(alts or []) + _WD_SOURCE_FALLBACKS) if w and not (w.lower() in seen or seen.add(w.lower()))]
-    for v in words[:7]:
+    """Workday's search-style multiselect. Two kinds of question:
+    * "How did you hear about us?": ONE answer; tries the wanted wording, then generic source words (Career Site, Job Board...).
+    * a LIST ("Skills": Python, SQL, ...): every item is added on its own, only when the list really offers it. The generic source words are
+      NEVER used here (Nov 20: a failed skills list fell back to "Company Website" and a junk skill 'Company Websites' would have been submitted)."""
+    q = _wd_question(loc)
+    is_source = bool(_SOURCE_Q.search(q))
+    alts = list(alts or []) + [x for x in value_variants(value)[1:] if x not in (alts or [])]
+    other_ok = bool(re.search(r"school|university|college|institution|field of study|degree|major", q, re.I))
+    items = [x.strip() for x in re.split(r"[;,]", value) if x.strip()]
+    if not is_source and re.search(r"skill", q, re.I):   # a skills list: any row that IS the skill (choose.skill_row), never the strict one-row rule
+        added = sum(1 for sk in items[:15] if wd_add_skill(page, loc, sk) or _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False))
+        return added > 0
+    if not is_source and len(items) > 1:
+        added = 0
+        for sk in items[:15]:
+            if _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False):
+                added += 1
+        return added > 0
+    return _wd_add_one(page, loc, value, alts, fallbacks=is_source or not q, allow_existing=True, extra=_OTHER_ROWS[:3] if other_ok else None)
+
+
+import time as _time
+
+FIELD_BUDGET_S = 45   # one field gets this long (all its searches, fallbacks, retries); then the caller moves on (Other / skip / ask), never minutes
+_DEADLINE = 0.0
+
+
+def start_budget(seconds: float = FIELD_BUDGET_S) -> None:
+    global _DEADLINE
+    _DEADLINE = _time.time() + seconds
+
+
+def over_budget() -> bool:
+    return bool(_DEADLINE) and _time.time() > _DEADLINE
+
+
+PICKED_FALLBACK = False   # the last choice was a DELIBERATE stand-in row (source question: 'Job portal' not offered -> 'LinkedIn'), not a mis-click
+CTX_REQUIRED = False   # is the field being set required? (set by apply_answer): only a required field may end on an "Other" row
+LEDGER = choose.Ledger()   # what was typed into which field in this run: the same query is never typed twice
+
+
+def _wd_choose_one(page, loc, value: str, allow_other: bool, allow_existing: bool = False) -> bool:
+    """Search list, chosen by MEANING (choose.py): widen a cut-short answer to the profile fact, search the ladder of forms (full, renamed place, shorter,
+    distinctive words, Other), pick only the row that holds all words of a form (several equal rows = ambiguous = narrow the search, never "the first"),
+    then READ BACK the chip: a wrong row is removed and the next query tried. Each query is typed once per field."""
+    global LAST_COMBO, PICKED_FALLBACK
+    q_text = _wd_question(loc)
+    key = f"{q_text[:40]}|{norm_key(value)}"
+    forms = choose.forms_for(value)
+    queries = choose.queries_for(value, forms, other=allow_other)
+    trail: list[str] = []
+    held0 = selected_items(loc)
+    if held0 and allow_existing:   # the field already holds something: keep it only when it IS the wanted value, else remove it and choose again
+        if any(choose.pick([h], forms).text or choose.same_choice(h, forms[0]) for h in held0):
+            return True
+        clear_multiselect(page, loc)
+        page.wait_for_timeout(300)
+    for q in queries:
+        if LEDGER.seen(key, q):
+            continue
+        if over_budget():
+            trail.append("time budget used")
+            break
+        is_other = choose.norm(q) == "other"
         try:
             _scroll(loc)
-            if _wd_selected(loc):
+            click(page, loc)
+            page.keyboard.press("Control+A")
+            loc.press_sequentially(re.sub(r"\(.*\)", "", q).strip() or q, delay=30, timeout=6000)
+            page.keyboard.press("Enter")
+            opts: list = []
+            for _ in range(30):
+                page.wait_for_timeout(120)
+                raw = visible_options(page, loc)
+                opts = [(o, t) for o, t in raw if t.strip() and not choose.NO_ROWS.match(t)]
+                if opts or raw:   # rows, or the list's own "No matches found": the search is answered, do not wait for more
+                    break
+            texts = [t for _, t in opts]
+            p = choose.pick(texts, forms, allow_other=is_other)
+            trail.append(f"{q[:22]!r}: {len(texts)} rows" + (f" -> {p.why}" if p.text else (f" (tied: {len(p.ambiguous)})" if p.ambiguous else " (no match)")))
+            LEDGER.note(key, q, (p.why if p.text else ("tied" if p.ambiguous else f"{len(texts)} rows, none fits")))
+            if not p.text:
+                page.keyboard.press("Escape")
+                continue
+            o = next(o for o, t in opts if t == p.text)
+            try:
+                inner = o.locator("button, [role=button]").first
+                if inner.count():
+                    o = inner
+            except Exception:  # noqa: BLE001
+                pass
+            if not click(page, o):
+                page.keyboard.press("Escape")
+                continue
+            page.wait_for_timeout(450)
+            held = selected_items(loc)
+            if any(choose.same_choice(h, p.text) for h in held):
+                LAST_COMBO = "chose " + p.text[:40] + " (" + p.why + ")"
+                PICKED_FALLBACK = p.why == "other row"
+                page.keyboard.press("Escape")
+                return True
+            if held:   # a different row went in (a click landed beside the wanted one): take it out, never keep a wrong value
+                clear_multiselect(page, loc)
+                LEDGER.note(key, q + " (click)", "wrong row after click: " + held[0][:30])
+                page.wait_for_timeout(300)
+            page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001
+            continue
+    LAST_COMBO = "no row chosen: " + " | ".join(trail)[:300]
+    return False
+
+
+def norm_key(v: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(v).lower()).strip()[:40]
+
+
+def _wd_add_one(page, loc, value: str, alts: list[str] | None, fallbacks: bool, allow_existing: bool, extra: list[str] | None = None) -> bool:
+    """Type one word into the multiselect, press ENTER (the list is only searched then), click the matching row (categories open a second
+    list: up to 3 levels), and call it done only when a pill shows. Without `fallbacks` only the wanted wording (and its alternatives) is tried."""
+    global LAST_COMBO, PICKED_FALLBACK
+    if not fallbacks:   # a fact (school, degree, skill, field of study): choose by meaning with read-back (choose.py)
+        return _wd_choose_one(page, loc, value, allow_other=bool(extra) or CTX_REQUIRED, allow_existing=allow_existing)
+    seen: set[str] = set()
+    words = [w for w in ([value] + list(alts or []) + (_WD_SOURCE_FALLBACKS if fallbacks else []) + list(extra or [])) if w and not (w.lower() in seen or seen.add(w.lower()))]
+    for v in words[:10]:
+        try:
+            _scroll(loc)
+            if allow_existing and _wd_selected(loc):
                 return True
             click(page, loc)
             page.keyboard.press("Control+A")
@@ -439,7 +628,7 @@ def set_workday_multiselect(page, loc, value: str, alts: list[str] | None = None
                 LAST_COMBO = f"workday multiselect '{v[:18]}' level {level}: {len(opts)} options e.g. " + " | ".join(t[:24] for t in texts[:5])
                 if not opts:
                     break
-                pick = best_option(texts, v) or next((t for t in texts if v.lower() in t.lower()), None) or (texts[0] if level else None)
+                pick = choose.match_option(value, texts) or choose.match_option(v, texts)   # never "the first row" of a category list
                 if not pick:
                     break
                 o = next(o for o, t in opts if t == pick)
@@ -448,11 +637,12 @@ def set_workday_multiselect(page, loc, value: str, alts: list[str] | None = None
                 page.wait_for_timeout(500)
                 if _wd_selected(loc):
                     page.keyboard.press("Escape")
+                    PICKED_FALLBACK = norm_key(v) != norm_key(value) and v in (_WD_SOURCE_FALLBACKS + list(extra or []))
                     return True
             page.keyboard.press("Escape")
         except Exception:  # noqa: BLE001
             continue
-    return _wd_selected(loc)
+    return allow_existing and _wd_selected(loc)
 
 
 def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
@@ -461,7 +651,8 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
     global LAST_COMBO
     if _wd_multi(loc):
         return set_workday_multiselect(page, loc, value, alts)
-    tries = [value] + [a for a in (alts or []) if a != value]
+    alts = list(alts or []) + [x for x in value_variants(value)[1:] if x not in (alts or [])]   # renamed places / shorter forms when the exact row is missing
+    tries = [value] + [a for a in alts if a != value]
     is_input = False
     try:
         is_input = loc.evaluate("e => e.tagName === 'INPUT' || e.isContentEditable")
@@ -483,6 +674,8 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
             return True
     close_open_lists(page)   # a list left open by the PREVIOUS dropdown (Workday keeps it open after a choice) would swallow this click: close it first
     for attempt, v in enumerate(tries[:5]):
+        if over_budget():
+            break
         try:
             if not visible_options(page, loc):
                 click(page, loc)
@@ -507,11 +700,6 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
                         break
             texts = [t for _, t in opts]
             pick = best_option(texts, full_value) or best_option(texts, v)
-            if not pick and is_input:   # one distinctive-word overlap, and only ONE such option (Race 'Asian (Indian)' -> 'Indian (India)')
-                toks = {w for w in re.findall(r"[a-z]{4,}", full_value.lower()) if w not in GENERIC_WORDS}
-                rel = [t for t in texts if toks & set(re.findall(r"[a-z]{4,}", t.lower()))]
-                if len(set(rel)) == 1:
-                    pick = rel[0]
             if not pick and (attempt > 0 or is_input):   # loose synonyms ("website" ~ "Corporate Website") only AFTER the exact wording had its chance (type-ahead below)
                 pick = alias_match(v, texts)
             if pick:
@@ -534,14 +722,20 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
                             page.keyboard.press("Escape")
                             continue
                     page.keyboard.press("Escape")   # close the list so it does not cover the next field
-                    page.wait_for_timeout(80)
-                    return True   # search-box dropdowns keep showing list items after a choice and never echo the value: a clicked option is the success signal
+                    page.wait_for_timeout(120)
+                    # READ BACK: the control must now show the chosen row (a click is not proof: a typed filter text or a click beside the row
+                    # looked "set" before, Nov 24 audit). A search box that keeps no visible value is accepted only when its list has closed.
+                    own = _own_text(loc)
+                    if (own and choose.same_choice(own, pick)) or (not own and is_input and _popup_closed(page, loc)):
+                        return True
+                    LAST_COMBO = f"clicked {pick[:30]!r} but the control shows {own[:30]!r}"
+                    continue
                 try:
                     o.hover()
                 except Exception:  # noqa: BLE001
                     pass
                 page.keyboard.press("Enter")
-                if _popup_closed(page):
+                if _popup_closed(page, loc):
                     return True
             if not pick and not is_input:
                 # a long scrolling list shows only some rows: type the name (a listbox jumps to the item that starts with it) and press Enter
@@ -581,19 +775,272 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
     return False
 
 
-def upload(page, loc, path: str) -> bool:
+_NO_ROWS = re.compile(r"^\W*(no (options?|results?|matches|items?|data|records)( found)?\.?|nothing found|loading|searching|select( one)?|choose|please select)\W*$", re.I)
+_OTHER_ROW = re.compile(r"^\W*(other|others|not listed|not applicable|n/?a|none( of the above)?|prefer not|not specified)\b", re.I)
+
+
+_ROWS_JS = r"""() => [...document.querySelectorAll('[role=option],[data-automation-id=promptOption],[role=listbox] li,li[role=menuitem],[role=menuitem]')]
+    .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 3 && r.height > 3; }).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim())"""
+_CLICK_ROW_JS = r"""(t) => { const o = [...document.querySelectorAll('[role=option],[data-automation-id=promptOption],[role=listbox] li,li[role=menuitem],[role=menuitem]')]
+    .find((e) => (e.innerText || '').replace(/\s+/g, ' ').trim() === t); if (!o) return false;
+    for (const n of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) o.dispatchEvent(new MouseEvent(n, {bubbles: true, cancelable: true, view: window}));
+    return true; }"""
+
+
+def js_pick(page, loc, wanted: str = "") -> str:
+    """Choose a row of a dropdown THROUGH THE PAGE'S OWN CODE (a DOM click, no real mouse: an overlay or a wrong focus cannot swallow it).
+    The row must MEAN the wanted value (choose.match_option); an "Other" row only for a required field. Nothing fits = '' (the caller asks the
+    owner or leaves an optional field empty). There is no 'best row anyway' any more: Yes->Hyderabad, Karnataka->Kerala (Nov 24 audit)."""
     try:
-        loc.set_input_files(path, timeout=8000)
-        page.wait_for_timeout(1200)
-        return True
+        close_open_lists(page)
+        loc.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); e.click(); }")
+        rows: list[str] = []
+        for _ in range(12):
+            page.wait_for_timeout(150)
+            rows = [t for t in dict.fromkeys(page.evaluate(_ROWS_JS)) if t and not _NO_ROWS.match(t)]
+            if rows:
+                break
+        pick = choose.match_option(wanted, rows, allow_other=CTX_REQUIRED) if rows else ""
+        if not pick or not page.evaluate(_CLICK_ROW_JS, pick):
+            close_open_lists(page)
+            return ""
+        page.wait_for_timeout(500)
+        try:
+            close_open_lists(page)
+        except Exception:  # noqa: BLE001
+            pass
+        return pick
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def selected_items(loc) -> list[str]:
+    """What a Workday search list currently HOLDS (its `value` stays empty: the choice sits in "N items selected" / the selected-item list)."""
+    try:
+        return [x for x in (loc.evaluate("""e => { const c = e.closest('[data-automation-id=multiSelectContainer]'); if (!c) return [];
+            return [...c.querySelectorAll('[data-automation-id=selectedItem]')].map((x) => (x.innerText || '').replace(/\\s+/g, ' ').trim()); }""") or []) if x]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def clear_multiselect(page, loc) -> int:
+    """Remove every item already selected in a Workday search list (a wrong choice saved in the draft stays on the field and the search then shows only
+    that one row). Clicks each item's delete button through the page's own code. Returns how many were removed."""
+    try:
+        return int(loc.evaluate("""e => { const c = e.closest('[data-automation-id=multiSelectContainer]'); if (!c) return 0; let n = 0;
+            c.querySelectorAll('[data-automation-id=DELETE_charm],[data-automation-id*=DELETE],[data-automation-id*=delete]').forEach((b) => { b.click(); n++; });
+            return n; }""") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+LAST_FALLBACK = ""   # what the last fallback saw (control kind, how many rows, which searches), for the log
+
+
+def _is_search_list(loc) -> bool:
+    """A search-type list shows nothing until something is typed (Workday: input placeholder "Search", enterkeyhint=search)."""
+    try:
+        return bool(loc.evaluate("e => e.tagName === 'INPUT' && (/search/i.test(e.getAttribute('placeholder') || '') || /search/i.test(e.getAttribute('enterkeyhint') || '') || !!e.closest('[data-automation-id=multiSelectContainer]'))"))
     except Exception:  # noqa: BLE001
         return False
 
 
+_NEG = re.compile(r"\b(not|no|never|none|don'?t|do not|decline|disagree|refuse|cannot|can'?t|unwilling|neither)\b", re.I)
+
+
+def has_negation(text: str) -> bool:
+    """Does the option say no / not / decline? Judged by its first words: "I do not agree to be bound..." is negative, "I agree to be bound ... and understand
+    that I must not disclose..." is not (a later "not" belongs to the promise, not to the answer)."""
+    return bool(_NEG.search(" ".join(str(text or "").split()[:5])))
+
+
+def _row_score(wanted_words: list[str], wnorm: str, row: str, wanted: str = "") -> float:
+    """How well a list row fits the wanted text: shared words + similarity, and the OPPOSITE MEANING never fits ("I agree" must not pick "I do not
+    agree to be bound", which shares the word "agree": Nov 20, a confidentiality agreement was answered "do not agree")."""
+    import difflib
+
+    rw = set(re.findall(r"[a-z0-9]{3,}", row.lower()))
+    overlap = (sum(1 for w in wanted_words if w in rw) / len(wanted_words)) if wanted_words else 0.0
+    score = 0.7 * overlap + 0.3 * difflib.SequenceMatcher(None, wnorm, _norm(row)).ratio()
+    if wanted and has_negation(wanted) != has_negation(row):
+        score -= 0.8
+    return score
+
+
+def choose_fallback(page, loc, wanted: str = "", hint: str = "") -> str:
+    """The value could not be set the normal way. LOOK at the control first (owner, Nov 20: "understand what the field is, what options it has, what you
+    can choose"), then decide:
+      1. a FIXED list shows its rows when opened; a SEARCH list shows nothing until something is typed, so it is searched with the wanted text and then
+         with each distinctive word of it, and with "Other" (the rows of every search are collected);
+      2. every row seen is scored against the wanted text (shared words + similarity); the best one is taken;
+      3. when nothing is close: an "Other / not listed / none" row, else the best row anyway (a required field must not stay empty).
+    Works for any list and any wording; it never needs to know the value. Returns the picked text or ''."""
+    global LAST_FALLBACK
+    wnorm = _norm(wanted)
+    words = [w for w in dict.fromkeys(re.findall(r"[a-z0-9]{4,}", wanted.lower()))]
+    alt_words = [w for v in value_variants(wanted)[1:] for w in re.findall(r"[a-z0-9]{4,}", v.lower()) if w not in words]   # equivalents (renamed places...)
+    search = _is_search_list(loc)
+    first = [" ".join(wanted.replace(",", " ").split()[:3])] if wanted.strip() else []
+    # "Other" comes right after the first real search: the field's own time budget used to run out before the last query, and without an Other row in the
+    # pool the closest-looking row was taken (a different college of the same name pattern: Nov 23 mock, 'Bhavnagar')
+    queries = [""] if not search else first + (["Other - " + hint] if hint else []) + ["Other"] + sorted(words, key=len, reverse=True)[:4] + list(dict.fromkeys(alt_words))[:3]
+    queries = [q for i, q in enumerate(queries) if q not in queries[:i]] or [""]
+
+    def open_and_read(q: str) -> list[tuple]:
+        close_open_lists(page)
+        _scroll(loc)
+        click(page, loc)
+        page.keyboard.press("Control+A")
+        if q:
+            loc.press_sequentially(q, delay=40, timeout=4000)
+            page.keyboard.press("Enter")
+        for _ in range(24):
+            page.wait_for_timeout(150)
+            rows = [(o, t) for o, t in visible_options(page, loc) if t.strip() and not _NO_ROWS.match(t)]
+            if rows:
+                return rows
+        return []
+
+    pool: dict[str, str] = {}   # row text -> the search that showed it
+    for q in queries:
+        if over_budget() and pool:
+            break
+        try:
+            for _o, t in open_and_read(q):
+                pool.setdefault(t, q)
+        except Exception:  # noqa: BLE001
+            continue
+    LAST_FALLBACK = f"{'search' if search else 'fixed'} list: {len(pool)} rows seen via {len(queries)} search(es)"
+    if not pool:
+        try:
+            close_open_lists(page)
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+    pick = choose.match_option(wanted, list(pool))   # the ONE row that means the value (no similarity score: Nov 24 audit)
+    if not pick and CTX_REQUIRED:   # nothing means it: a REQUIRED field may take the list's own Other / Not listed row, never a neighbouring row
+        # "Other - <country>" rows exist per country (Workday school lists): the candidate's own country first
+        pick = next((t for t in pool if _OTHER_ROW.match(t) and hint and hint.lower() in t.lower()), "") or next((t for t in pool if _OTHER_ROW.match(t)), "")
+    if not pick:   # no row means it and no Other row: a wrong factual value is worse than none (the caller asks / skips an optional field)
+        if True:
+            try:
+                close_open_lists(page)
+            except Exception:  # noqa: BLE001
+                pass
+            return ""
+    q = pool[pick]
+    try:
+        for o, t in open_and_read(q):
+            if t == pick:
+                try:
+                    inner = o.locator("button, [role=button]").first
+                    if inner.count():
+                        o = inner
+                except Exception:  # noqa: BLE001
+                    pass
+                if click(page, o):
+                    page.wait_for_timeout(400)
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return pick
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        close_open_lists(page)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+_UPLOAD_ERR = re.compile(r"(upload|file).{0,40}(fail|error|unsupported|invalid|too large|not allowed|could not)|(unsupported|invalid) (file|format)|(fail|error)\w* (to )?upload", re.I)
+_FILE_BTN = re.compile(r"select file|upload|browse|attach|choose file|add file|drop", re.I)
+
+
+def upload_seen(page, loc, stem: str) -> str:
+    """Did the page ACCEPT the file? 'name' = its name is shown, 'kept' = the input still holds it, 'error' = the page says the upload failed, '' = no sign."""
+    try:
+        st = page.evaluate("""([stem]) => { const t = (document.body.innerText || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+            return { name: !!stem && t.includes(stem), busy: !!document.querySelector('[aria-busy=true],[role=progressbar],.spinner,[class*=uploading i]') }; }""", [stem])
+        if st.get("name"):
+            return "name"
+        if st.get("busy"):
+            return "busy"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if loc.evaluate("e => !!(e.files && e.files.length)"):
+            return "kept"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def accept_upload_confirm(page) -> bool:
+    """A confirmation the page raises BECAUSE of our upload ("Uploading your CV again will overwrite the prefilled data. Do you wish to proceed?" on
+    SuccessFactors; "Replace file?"): answer Yes / OK. Only dialogs that talk about the upload are touched."""
+    try:
+        return bool(page.evaluate("""() => {
+            const vis = (e) => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e); return r.width > 20 && r.height > 10 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+            for (const d of document.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[class*=modal i],[class*=dialog i],[class*=popup i]')) {
+                if (!vis(d)) continue; const t = (d.innerText || '').toLowerCase();
+                if (!/(upload|replace|overwrite|resume|cv|attachment)/.test(t) || !/(proceed|overwrite|replace|continue|sure)/.test(t)) continue;
+                const b = Array.from(d.querySelectorAll('button,[role=button],input[type=button],input[type=submit],a')).find((x) => vis(x) && /^(yes|ok|okay|proceed|continue|confirm|replace)$/i.test((x.innerText || x.value || '').trim()));
+                if (b) { b.click(); return true; }
+            }
+            return false; }"""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def upload(page, loc, path: str) -> bool:
+    """Attach the resume AND CHECK THAT THE PAGE TOOK IT (owner, Nov 23: NTT DATA did not move on because the resume never registered, while the run
+    believed it had uploaded and chased a "phone" error). Tries the input directly; when the page shows no sign (name, or an input that kept the file), uses
+    the page's own file-chooser button like a person would. Returns True only with a sign of success."""
+    import os
+
+    stem = re.sub(r"[^a-z0-9]+", " ", os.path.splitext(os.path.basename(path))[0].lower()).strip()
+    for attempt in (0, 1):
+        try:
+            if attempt == 0:
+                loc.set_input_files(path, timeout=8000)
+            else:   # the visible button that opens the chooser (Select File / Upload / Browse), pressed with a real click
+                btn = page.get_by_role("button", name=_FILE_BTN).first
+                if not btn.count():
+                    btn = page.get_by_text(_FILE_BTN).first
+                with page.expect_file_chooser(timeout=6000) as fc:
+                    btn.click(timeout=4000)
+                fc.value.set_files(path)
+        except Exception:  # noqa: BLE001
+            continue
+        for _ in range(16):   # up to ~6 s: uploads show a spinner, then the name
+            page.wait_for_timeout(400)
+            if accept_upload_confirm(page):
+                page.wait_for_timeout(800)
+            seen = upload_seen(page, loc, stem)
+            if seen in ("name", "kept"):
+                page.wait_for_timeout(500)
+                try:
+                    bad = page.evaluate("() => (document.body.innerText || '').slice(0, 6000)")
+                    if _UPLOAD_ERR.search(bad or "") and seen != "name":
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
+            if seen == "busy":
+                continue
+    return False
+
+
 def apply_answer(page, snap: dict, field: dict[str, Any], ans: dict[str, Any]) -> bool:
+    global CTX_REQUIRED, PICKED_FALLBACK
+    PICKED_FALLBACK = False
+    start_budget()   # EVERY field starts its own clock (a deadline left over from the previous field made the next one give up at once)
     k, value = field["kind"], ans["value"]
     if not value:
         return False
+    CTX_REQUIRED = bool(field.get("required"))
     if k == "radio":
         return choose_radio(page, snap, field, value)
     loc = locate(snap, field["id"])
@@ -604,3 +1051,43 @@ def apply_answer(page, snap: dict, field: dict[str, Any], ans: dict[str, Any]) -
     if k == "combo":
         return set_combo(page, loc, value, ans.get("alts"))
     return set_text(page, loc, value)
+
+
+
+def wd_add_skill(page, loc, skill: str) -> bool:
+    """Workday skills box: type the skill, Enter, take the row that IS the skill (choose.skill_row), read the chip back."""
+    if any(choose.skill_row([h], skill) for h in selected_items(loc)):
+        return True   # already there
+    try:
+        _scroll(loc)
+        click(page, loc)
+        page.keyboard.press("Control+A")
+        loc.press_sequentially(skill, delay=25, timeout=6000)
+        page.keyboard.press("Enter")
+        texts: list[str] = []
+        opts: list = []
+        for _ in range(30):
+            page.wait_for_timeout(120)
+            raw = visible_options(page, loc)
+            opts = [(o, t) for o, t in raw if t.strip() and not choose.NO_ROWS.match(t)]
+            if opts or raw:
+                break
+        texts = [t for _, t in opts]
+        row = choose.skill_row(texts, skill)
+        if not row:
+            page.keyboard.press("Escape")
+            return False
+        o = next(o for o, t in opts if t == row)
+        try:
+            inner = o.locator("button, [role=button]").first
+            if inner.count():
+                o = inner
+        except Exception:  # noqa: BLE001
+            pass
+        click(page, o)
+        page.wait_for_timeout(450)
+        ok = any(choose.skill_row([h], skill) for h in selected_items(loc))
+        page.keyboard.press("Escape")
+        return ok
+    except Exception:  # noqa: BLE001
+        return False

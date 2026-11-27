@@ -15,12 +15,15 @@ BLOCKED = re.compile(r"(access denied|you have been blocked|request unsuccessful
 OTP_LABEL = re.compile(r"(verification|security|one[- ]?time|confirmation|activation|passcode|otp|authenticat)\w* ?(code|pin|password|number)?|^code$|enter (the )?code|6[- ]digit", re.I)
 VERIFY_EMAIL = re.compile(r"(verify your email|check your (e-?mail|inbox)|we('| ha)ve sent (you )?(an )?(e-?mail|a link|a verification)|confirmation (e-?mail|link)|activate your account|"
                           r"click (on )?the link (in|we)|email (has been|was) sent|verification (e-?mail|link) (has been |was )?sent)", re.I)
-APPLY_WORDS = re.compile(r"^(apply( now| here| for this job| for job| to this job| online| externally)?|apply manually|start (your )?application|i'?m interested|apply (on|at|via|through) (the )?(company|employer)( (career|careers))?( site| website| page)?|apply (externally|on website)|"
+APPLY_WORDS = re.compile(r"^(apply( now| here| for this job| for job| to this job| online| externally)?|apply manually|autofill with (my )?resume|start (your )?application|i'?m interested|apply (on|at|via|through) (the )?(company|employer)( (career|careers))?( site| website| page)?|apply (externally|on website)|"
                          r"easy apply|submit (your )?application|begin application|apply with (linkedin|resume)|use my last application|quick apply|apply for this position)$", re.I)
 FINAL = re.compile(r"^(submit( your| my| the)?( application)?|send application|finish( application)?|apply|apply now|complete application|confirm( and submit)?|review and submit|submit & apply|agree and submit)$", re.I)
 NEXT = re.compile(r"^(save (and|&) continue|next|continue|proceed|save and next|next step|go to next|continue to .+|save & next|save|review|next page|continue application)$", re.I)
 SIGNIN_BTN = re.compile(r"^(sign ?in|log ?in|login|submit)$", re.I)
 CREATE_BTN = re.compile(r"(create (an )?account|register|sign ?up|join now|get started)", re.I)
+
+
+REQUEST_CODE = re.compile(r"^(get|send|request|generate|email|e-mail|resend)( me)?( an?| the| my)? (otp|code|verification code|one[- ]?time (code|password|pin)|passcode|pin)\b", re.I)
 
 
 def classify(s: dict) -> str:
@@ -34,9 +37,10 @@ def classify(s: dict) -> str:
     # it is a masked (password) input, and no other labelled field
     code_like = [f for f in fields if re.search(r"(access|verification|security|authentication|one[- ]?time|confirmation|sign[- ]?in|login) ?code|\botp\b|passcode", f"{f['label']} {f['name']}", re.I)]
     others = [f for f in fields if f not in code_like and f["label"].strip() and f["kind"] not in ("file",)]
-    if len(code_like) == 1 and not others and not re.search(r"(new|confirm|re-?enter|current|old) ?password", " ".join(f["label"] for f in fields), re.I):
+    digit_boxes = len(code_like) >= 4 and all(f.get("maxlength") == 1 for f in code_like)   # Amazon: six one-digit boxes, all labelled "Enter verification code"
+    if (len(code_like) == 1 or digit_boxes) and not others and not re.search(r"(new|confirm|re-?enter|current|old) ?password", " ".join(f["label"] for f in fields), re.I):
         return "otp"
-    if any(re.search(r"not a robot|captcha|are you human|verify you are human|i am human", f"{f['label']} {f['name']}", re.I) for f in fields):
+    if any(re.search(r"not a robot|captcha|are you human|verify you are human|i am human", f"{f['label']} {f['name']}", re.I) for f in fields)             or any(re.search(r"captcha|security code image|refresh (the )?image", b["text"], re.I) for b in s["buttons"]):   # an unlabelled code box next to "Load new CAPTCHA" (Zoho Recruit)
         return "captcha"   # a visible "I'm not a robot" box (Indeed's final page, many forms): only the owner can tick it
     if s.get("captcha") and len(fillable) <= 4 and not any(f["kind"] == "textarea" for f in fillable):
         if BLOCKED.search(text) or len(text) < 400:
@@ -57,7 +61,7 @@ def classify(s: dict) -> str:
     if CLOSED.search(text) and len(fillable) < 3 and not any(APPLY_WORDS.match(b["text"]) for b in s["buttons"] if not b["disabled"]):
         return "closed"
 
-    if re.search(r"(user ?name (cannot|can'?t|can not) be used|user ?name (is )?(already )?(taken|in use|not available|exists)|already (an )?account|account (already )?exists|already registered|already have an account (with|for) (this|that) e-?mail|e-?mail (is )?already (in use|registered|exists))", low) and not any(f["kind"] == "password" for f in fields):
+    if re.search(r"(user ?name (cannot|can'?t|can not) be used|user ?name (is )?(already )?(taken|in use|not available|exists)|already (an )?account|account (already )?exists|already registered|already have an account (with|for) (this|that) e-?mail|e-?mail (is )?already (in use|registered|exists)|this e-?mail (address )?is (not available|unavailable|taken))", low) and not any(f["kind"] == "password" for f in fields):
         return "account_exists"
     # one-time code: a single short input labelled like a code, or autocomplete=one-time-code, or several single-digit boxes
     boxes = [f for f in fillable if f["kind"] in ("text", "number", "code", "tel")]
@@ -68,8 +72,17 @@ def classify(s: dict) -> str:
         digits = [f for f in boxes if f["maxlength"] == 1]
         if len(digits) >= 4:
             return "otp"
+        # Oracle Cloud HCM (Nov 26: Coherent, NOV): 6 boxes "Enter verification code digit N" WITHOUT maxlength=1 -> read as unknown facts,
+        # "Needs a fact I don't have" / the runner hung until killed. Several boxes labelled as a code = a one-time-code step.
+        coded = [f for f in boxes if OTP_LABEL.search(f"{f['label']} {f['name']} {f['placeholder']}")]
+        if len(coded) >= 4:
+            return "otp"
         if len(boxes) == 1 and OTP_LABEL.search(f"{boxes[0]['label']} {boxes[0]['name']} {boxes[0]['placeholder']}") and re.search(r"code|otp|pin|verif", f"{boxes[0]['label']} {boxes[0]['name']} {boxes[0]['placeholder']} {low[:400]}", re.I):
             return "otp"
+    # a "Get OTP" / "Send code" button = a one-time-code step, never "open the link in your e-mail" (Nov 24 Roche: read as verify_email, the runner
+    # fetched an old mail link, landed on the job page, pressed Apply again: 5 loops, 4.5 min)
+    if not pw and len(fillable) <= 3 and any(REQUEST_CODE.match(b["text"].strip()) for b in s["buttons"] if not b["disabled"]):
+        return "otp"
     if VERIFY_EMAIL.search(text[:1500]) and len(fillable) <= 2 and not pw:
         return "verify_email"
 

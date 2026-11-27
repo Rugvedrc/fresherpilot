@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- FresherPilot resume template: the FlowCV layout of the owner's resume (A4, Source Sans 3).
+     LAYOUT IS FIXED: only the {{SLOTS}} are filled, by fresherpilot/apply/resume_builder.py.
+     Elements with data-check are measured after rendering (lines used) to enforce the one-line rules. -->
+<html><head><meta charset="utf-8"><title>{{TITLE}}</title>
+<style>
+{{FONT_CSS}}
+@page { size: A4; margin: 0; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 210mm; }
+body { font-family: 'Source Sans 3', 'Source Sans Pro', Calibri, sans-serif; font-size: 9pt; line-height: 10.5pt; color: #000;
+       padding: 7.2mm 9.4mm 6mm 10mm; zoom: var(--zoom, 1); }
+a { color: inherit; text-decoration: none; }
+b { font-weight: 700; }
+.name { font-size: 14pt; line-height: 17pt; font-weight: 700; text-align: center; }
+.headline { font-size: 11pt; line-height: 14pt; font-style: italic; text-align: center; margin-top: 2.6pt; white-space: nowrap; }
+.contact { text-align: center; margin-top: 7pt; }
+.contact .sep { margin: 0 5.5pt; }
+.sec { margin-top: 11.2pt; }
+.sec h2 { font-size: 10pt; line-height: 12pt; font-weight: 700; letter-spacing: .45pt; text-transform: uppercase;
+          border-bottom: .9pt solid #000; padding-bottom: 1.6pt; margin-bottom: 5pt; }
+.profile { }
+.skills div { margin-bottom: 4.5pt; }
+.skills div:last-child { margin-bottom: 0; }
+.ent { margin-bottom: 6pt; }
+.ent:last-child { margin-bottom: 0; }
+.row { display: flex; justify-content: space-between; align-items: baseline; gap: 10pt; }
+.row .d { white-space: nowrap; }
+.emp { margin-bottom: 2.3pt; }
+.nest { margin-left: 2.2pt; padding-left: 7.3pt; border-left: .6pt solid #9a9a9a; }
+.nest .role { margin-bottom: 6pt; }
+.nest .role:last-child { margin-bottom: 0; }
+ul { list-style: none; }
+li { position: relative; white-space: normal; }
+li::before { content: "–"; position: absolute; left: -9pt; }
+.single ul { padding-left: 15.3pt; }
+.nest ul { padding-left: 15.3pt; }
+.lnk { display: inline-block; width: 6.6pt; height: 6.6pt; margin-left: 2.4pt; vertical-align: 0; }
+.ach div { margin-bottom: 6pt; }
+.ach div:last-child { margin-bottom: 0; }
+.ach a.pl { font-weight: 700; font-style: italic; text-decoration: underline; }
+.edu .row { margin-bottom: 6pt; }
+.edu .row:last-child { margin-bottom: 0; }
+</style></head>
+<body>
+<div class="name">{{NAME}}</div>
+<div class="headline" data-check="headline">{{HEADLINE}}</div>
+<div class="contact">{{CONTACT}}</div>
+
+<section class="sec"><h2>Profile</h2><div class="profile" data-check="summary">{{SUMMARY}}</div></section>
+<section class="sec"><h2>Skills</h2><div class="skills">{{SKILLS}}</div></section>
+<section class="sec"><h2>Professional Experience</h2>{{EXPERIENCE}}</section>
+<section class="sec"><h2>Technical Projects</h2>{{PROJECTS}}</section>
+<section class="sec"><h2>Technical Achievements</h2><div class="ach">{{ACHIEVEMENTS}}</div></section>
+<section class="sec"><h2>Education</h2><div class="edu">{{EDUCATION}}</div></section>
+</body></html>

@@ -67,8 +67,13 @@ function metered(db) {
            batch: async (stmts) => { const res = await db.batch(stmts.map((x) => x.__raw || x)); res.forEach((x) => addUse(x.meta)); return res; } };
 }
 const utcDay = () => new Date().toISOString().slice(0, 10);
-async function flushUse(env) {  // one small write: today's totals += what this run used
+let lastFlush = Date.now();  // a fresh isolate waits too (starting at 0 made every new isolate flush on its first request)
+async function flushUse(env) {  // one small write: today's totals += what this isolate used
   if (!USE.r && !USE.w) return;
+  // Nov 22: the meter used to write after EVERY request (64k of the 100k daily writes were the meter itself, from the
+  // 8 s Claude-link poll + the readers' calls). Now it waits until there is something worth saving: 2 min or a bigger use.
+  if (USE.w < 30 && USE.r < 20000 && now() - lastFlush < 120000) return;
+  lastFlush = now();
   const r = USE.r, w = USE.w;
   USE.r = 0; USE.w = 0;
   try {
@@ -90,7 +95,8 @@ async function getState(env, k, dflt = null) {
   return r ? JSON.parse(r.v) : dflt;
 }
 async function setState(env, k, v) {
-  await env.DB.prepare("INSERT INTO state (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(k, JSON.stringify(v)).run();
+  // WHERE ...: an unchanged value (ai_lock 0 -> 0, same heartbeat...) writes nothing
+  await env.DB.prepare("INSERT INTO state (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE v IS NOT excluded.v").bind(k, JSON.stringify(v)).run();
 }
 
 // ---------------------------------------------------------------- same rules as the laptop app
@@ -761,8 +767,11 @@ const mapLinkedIn = (x) => {
 
 async function srcApify(env, b) {
   if (!env.APIFY_TOKEN) return 0;
-  const auth = { headers: { Authorization: `Bearer ${env.APIFY_TOKEN}` } };
   const st = await getState(env, "ap", { runs: {}, last: {}, spend: {} });
+  // several keys (comma-separated secret): a run in progress stays on its own key; a new run takes the first key with credit left
+  const tokens = String(env.APIFY_TOKEN).split(/[,;\s]+/).filter(Boolean);
+  const authOf = (t) => ({ headers: { Authorization: `Bearer ${t}` } });
+  let auth = authOf((Object.values(st.runs || {})[0] || {}).token || tokens[0]);
   const today = new Date().toISOString().slice(0, 10);
   st.spend = { [today]: (st.spend || {})[today] || 0 };
 
@@ -793,8 +802,16 @@ async function srcApify(env, b) {
   }
 
   // 2) start the source that has waited longest, if today's budget allows
-  const limRes = await b.fetch(`${APIFY}/users/me/limits`, auth);
-  const lim = (await limRes.json().catch(() => ({}))).data;
+  let limRes, lim;
+  let bestLeft = -1;
+  for (const t of tokens) {
+    const r = await b.fetch(`${APIFY}/users/me/limits`, authOf(t));
+    const l = (await r.json().catch(() => ({}))).data;
+    if (!l || !l.limits) { if (!lim) { limRes = r; } continue; }
+    const lf = l.limits.maxMonthlyUsageUsd - l.current.monthlyUsageUsd;
+    if (lf > bestLeft) { bestLeft = lf; lim = l; limRes = r; auth = authOf(t); st.tok = t; }
+    if (lf >= 0.03) break;  // this key still has credit: use it
+  }
   if (!lim || !lim.limits) throw new Error(`Apify rejected the token (HTTP ${limRes.status}): put a valid APIFY_API_KEY in .env and run python cloud/deploy.py`);
   const left = lim.limits.maxMonthlyUsageUsd - lim.current.monthlyUsageUsd;
   const daysLeft = Math.max(1, Math.ceil((Date.parse(lim.monthlyUsageCycle.endAt) - now()) / DAY));
@@ -843,7 +860,7 @@ async function srcApify(env, b) {
       throw new Error(`Apify did not start ${job.key} (HTTP ${res.status}): ${String(body.error?.message || body.error?.type || JSON.stringify(body)).slice(0, 200)}`);
     }
     if (data.id) {
-      st.runs[job.key] = { id: data.id, cap, at: now(), offset: 0 };
+      st.runs[job.key] = { id: data.id, cap, at: now(), offset: 0, token: st.tok };
       st.spend[today] = (st.spend[today] || 0) + cap;  // reserved until the real cost is known
       st.prev = { ...(st.prev || {}), [job.key]: now() };
     }
@@ -1302,10 +1319,26 @@ async function claim(env, keys) {
   return true;
 }
 
+async function alreadyApplied(env, uid, title, company) {
+  try {
+    await ensureApplied(env);
+    const row = await env.DB.prepare("SELECT 1 AS x FROM applied WHERE uid <> ? AND at > ? AND lower(trim(company)) = ? AND lower(trim(title)) = ? LIMIT 1")
+      .bind(uid, now() - 45 * DAY, String(company).trim().toLowerCase(), String(title).trim().toLowerCase()).first();
+    return !!row;
+  } catch { return false; }
+}
+
 async function sendAlert(env, b, { uid, text, url, blog_url, source, keys, company, title, apply_mode }) {
   const prior = await env.DB.prepare("SELECT uid FROM alerts WHERE uid = ?").bind(uid).first();
   if (prior) return false;
   if ((await getState(env, "alerts_off", false)) || !env.TELEGRAM_CHAT_ID) return false;  // paused: keep the job claimable for later
+  // A role the owner already APPLIED to (any board, any time): reposts and other boards' copies come with new ids, and the 2-day claim has
+  // long expired (Nov 20: HCLTech "Technical Specialist" was alerted ~20 times 6 days after the application; the board then says "already applied").
+  if (title && company && await alreadyApplied(env, uid, title, company)) {
+    await env.DB.prepare("INSERT OR IGNORE INTO alerts (uid, text, url, blog_url, source, state, at) VALUES (?, ?, ?, ?, ?, 'dup', ?)")
+      .bind(uid, text, url || "", blog_url || "", source || "", now()).run();
+    return false;
+  }
   if (!(await claim(env, keys || []))) {  // the same job (repost / other board) was already alerted or seen
     await env.DB.prepare("INSERT OR IGNORE INTO alerts (uid, text, url, blog_url, source, state, at) VALUES (?, ?, ?, ?, ?, 'dup', ?)")
       .bind(uid, text, url || "", blog_url || "", source || "", now()).run();
@@ -1485,9 +1518,27 @@ async function onTelegram(env, update) {
   }
   const text = String(m.text || "").trim();
   const say = (t) => tg(env, b, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: t, parse_mode: "HTML" });
+  const replyTo = m.reply_to_message?.message_id;   // /claude, and a reply to a message Claude sent / the "System active" message
+  if (/^\/claude(@\w+)?(\s|$)/i.test(text) || (replyTo && (await getState(env, "claude_msgs", [])).includes(replyTo))) return claudeTelegram(env, b, m, text || String(m.caption || ""), say);
   if (await applyTelegram(env, b, m, say, APPLY_H, READER_REPO)) return;  // verification code / link for a waiting portal, /apply, /applystatus
   if (!text.startsWith("/")) return ingestForward(env, b, m, say);  // any non-command message = jobs to read
-  if (text.startsWith("/jobs") || text.startsWith("/easy") || text.startsWith("/site")) {
+  if (text.startsWith("/priority")) {
+    // ⭐ priority jobs (target companies) only, that you have NOT marked (Applied / Seen / Not for me) and not applied to by any route
+    // (auto-apply, the app, a Telegram tap: the `applied` table). Newest first, up to 10.
+    await ensureApplied(env);
+    const rows = (await env.DB.prepare(`SELECT a.* FROM alerts a WHERE a.state IS NULL AND a.text LIKE '%PRIORITY%'
+      AND NOT EXISTS (SELECT 1 FROM applied p WHERE p.uid = a.uid) AND NOT EXISTS (SELECT 1 FROM actions x WHERE x.uid = a.uid)
+      ORDER BY a.at DESC LIMIT 10`).all()).results;
+    if (!rows.length) return say("⭐ No open priority jobs: every priority job sent so far is applied, seen or marked not for you.");
+    await say(`⭐ <b>${rows.length} priority job(s) you haven't seen or applied to</b> (newest first):`);
+    let sent = 0, why = "";
+    for (const r of rows) {
+      const res = await tg(env, b, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: r.text, parse_mode: "HTML",
+        disable_web_page_preview: true, reply_markup: { inline_keyboard: buttons(r.uid, r.url, r.blog_url, r.source) } });
+      if (res.ok) sent++; else why = String(res.description || "").slice(0, 120);
+    }
+    if (sent < rows.length) await say(`⚠️ ${rows.length - sent} of ${rows.length} jobs could not be shown: ${esc(why)}`);
+  } else if (text.startsWith("/jobs") || text.startsWith("/easy") || text.startsWith("/site")) {
     // /easy = Easy Apply jobs (do them on the phone), /site = company-site jobs (do them on the laptop)
     const want = text.startsWith("/easy") ? "easy" : text.startsWith("/site") ? "site" : null;
     const all = (await env.DB.prepare(`SELECT a.*, j.apply_mode, j.source AS jsource FROM alerts a LEFT JOIN jobs j ON j.id = a.uid
@@ -1571,12 +1622,14 @@ async function onTelegram(env, update) {
 }
 
 const HELP_TEXT = "🤖 <b>FresherPilot commands</b>\n\n" +
+  "/priority - ⭐ priority jobs you haven't seen or applied to\n" +
   "/jobs - newest jobs you haven't marked yet\n" +
   "/easy - 📱 Easy Apply ones (apply on the phone)\n" +
   "/site - 💻 company-site ones (apply on the laptop)\n" +
   "/dashboard - how many jobs you applied today (and priority ones)\n" +
   "/status - pipeline now: each source's last read, jobs per stage, alerts\n" +
   "/laptopoff - hand everything to the cloud right now (it reads 24/7 anyway)\n" +
+  "/claude - talk to Claude Code on your laptop (works while a session runs the link)\n" +
   "/stop - pause alerts\n" +
   "/resume - turn alerts back on\n" +
   "/help - this list\n\n" +
@@ -1587,6 +1640,32 @@ const HELP_TEXT = "🤖 <b>FresherPilot commands</b>\n\n" +
 
 const STEPS = { blog: srcBlog, telegram: srcTelegram, linkedin: srcLinkedIn, careers: srcCareers, internshala: srcInternshala,
                 wellfound: srcWellfound, apify: srcApify };
+
+// ---------------------------------------------------------------- the Claude link (Nov 21 2026)
+// /claude -> "System active" if a Claude Code session is polling (scripts/claude_link.py heartbeats through /api/claude/poll), else a clear "not active".
+// A reply to that message (or to anything Claude sent) lands in D1 claude_inbox; the session reads it and answers through /api/claude/say.
+// Only the owner's chat gets here (the stranger check above), so nobody else can talk to the session.
+const CLAUDE_ALIVE_MS = 90e3;
+async function ensureClaudeInbox(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS claude_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, text TEXT, tg_id INTEGER, reply_to INTEGER)").run();
+}
+async function claudeAlive(env) { return now() - (await getState(env, "claude_hb", 0)) < CLAUDE_ALIVE_MS; }
+async function claudeRemember(env, id) {
+  if (!id) return;
+  const l = await getState(env, "claude_msgs", []); l.push(id); await setState(env, "claude_msgs", l.slice(-80));
+}
+async function claudeTelegram(env, b, m, text, say) {
+  const body = text.replace(/^\/claude(@\w+)?/i, "").trim(), alive = await claudeAlive(env);
+  if (/^\/claude/i.test(text) && !body) {
+    if (!alive) return say("🔴 <b>Claude is not active right now.</b>\nOpen Claude Code on your laptop and tell it: <i>start the Telegram link</i> (or run <code>python -m scripts.claude_link</code>). Then send /claude again.");
+    const r = await tg(env, b, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, parse_mode: "HTML", text: "🟢 <b>System active.</b>\nReply to <b>this message</b> with what you want. Claude gets it and answers here." });
+    await claudeRemember(env, r?.result?.message_id);
+    return;
+  }
+  await ensureClaudeInbox(env);
+  await env.DB.prepare("INSERT INTO claude_inbox (at, text, tg_id, reply_to) VALUES (?, ?, ?, ?)").bind(now(), (body || text).slice(0, 4000), m.message_id, m.reply_to_message?.message_id || null).run();
+  await say(alive ? "✓ Sent to Claude. The answer comes here." : "✓ Saved, but Claude is <b>not active</b> right now. It reads this when a session starts the link.");
+}
 
 // ---------------------------------------------------------------- pipeline status (dashboard + /status)
 
@@ -1603,7 +1682,7 @@ async function pipelineStatus(env) {
   const ghTimes = (keys) => Math.max(0, ...keys.map((k) => (gh[k] || 0) * 1000));
   // name, read by, expected minutes between reads, last good read (ms)
   const rows = [
-    ["LinkedIn", "GitHub reader (2 machines)", 5, ghTimes(["linkedin_li0", "linkedin_li1", "linkedin"])],
+    ["LinkedIn", "GitHub reader (4 machines)", 5, ghTimes(["linkedin_li0", "linkedin_li1", "linkedin_li2", "linkedin_li3", "linkedin"])],
     ["Indeed", "GitHub reader", 8, ghTimes(["indeed", "indeed_ic0", "indeed_ic1"])],
     ["Telegram", "cloud, checked every minute", 2, tg.checked || 0],
     ["Naukri", "cloud via Apify", 8, naukriStart || 0],
@@ -1667,6 +1746,9 @@ async function dispatchReader(env, b) {
 async function aiAndAlerts(env, b, tight) {
   const lockAt = await getState(env, "ai_lock", 0);
   if (now() - lockAt < 45000) return { kept: [], sent: 0 };
+  // nothing to judge and not the minute for the missed-alert sweep: skip the lock (2 writes per tick otherwise)
+  const sweepMinute = Math.floor(now() / 60000) % (tight ? 30 : 5) === 0;
+  if (!sweepMinute && !(await env.DB.prepare("SELECT 1 AS x FROM jobs WHERE status = 'new' AND tries < 3 LIMIT 1").first())) return { kept: [], sent: 0 };
   await setState(env, "ai_lock", now());
   try {
     // AI check + alerts (also for jobs found before the laptop came back)
@@ -1866,6 +1948,20 @@ async function route(req, env, ctx) {
       const rows = (await env.DB.prepare("SELECT day, provider, model, key_no, step, calls, fails, tok_in, tok_out, tok_total, tok_cached FROM ai_usage WHERE day >= ? ORDER BY day, provider, model, key_no, step").bind(from).all()).results;
       return json({ day_is: "IST", groq_limit_per_key_model_per_day: 200000, rows });
     }
+    if (url.pathname === "/api/claude/poll") {   // the session's link: heartbeat + new messages after ?after=<id>
+      await ensureClaudeInbox(env);
+      if (now() - (await getState(env, "claude_hb", 0)) > 30e3) await setState(env, "claude_hb", now());
+      const rows = (await env.DB.prepare("SELECT id, at, text, reply_to FROM claude_inbox WHERE id > ? ORDER BY id LIMIT 20").bind(+(url.searchParams.get("after") || 0)).all()).results;
+      return json({ ok: true, messages: rows });
+    }
+    if (url.pathname === "/api/claude/say" && req.method === "POST") {   // Claude's answer to the owner's Telegram (replying to it continues the conversation)
+      const body = await req.json().catch(() => ({})), text = String(body.text || "").slice(0, 3900);
+      if (!text) return json({ detail: "empty" }, 400);
+      const r = await tg(env, new Budget(5), "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: "🤖 " + text, ...(body.reply_to ? { reply_to_message_id: body.reply_to } : {}) });
+      await claudeRemember(env, r?.result?.message_id);
+      return json({ ok: !!r?.ok, message_id: r?.result?.message_id || null, error: r?.ok ? null : r?.description || "send failed" });
+    }
+    if (url.pathname === "/api/claude/stop") { await setState(env, "claude_hb", 0); return json({ ok: true }); }   // the session says goodbye: /claude shows "not active" at once
     if (url.pathname === "/api/status") {
       const c = await env.DB.prepare("SELECT COUNT(*) AS n, SUM(status='keep') AS k, SUM(status='new') AS p, SUM(status='reject') AS r FROM jobs WHERE found_at > ?").bind(now() - DAY).first();
       return json({ d1: await d1Use(env), laptop_seen: await getState(env, "laptop_seen", 0), jobs: c, last_error: await getState(env, "last_error", null),

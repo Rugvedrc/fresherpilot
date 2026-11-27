@@ -241,8 +241,14 @@ def notify_new(jobs: list[dict[str, Any]]) -> int:
         same = state.setdefault("keys", {})  # loose keys of alerted jobs: the same job from another board / a repost
         todo = []
         now = time.time()
+        cloud_sends = _cloud() is not None
         for j, v in _approved_unvisited(jobs):
             if visited.uid(j) in sent:
+                continue
+            if cloud_sends and j.get("found_by") == "cloud":
+                # The cloud found it, judged it and alerted it itself (one "already alerted" list: D1 claims). Announcing it again from the
+                # laptop made every app start send "N more new jobs passed the AI check" for jobs you had already been shown (Nov 24).
+                sent[visited.uid(j)] = now
                 continue
             sent[visited.uid(j)] = now
             loose = visited.keys(j)[2:]
@@ -269,11 +275,10 @@ def notify_new(jobs: list[dict[str, Any]]) -> int:
         except Exception:  # noqa: BLE001 — one failed message never stops the rest
             pass
         time.sleep(1.1)  # Telegram: about 1 message per second per chat
-    rest = len(recent) - done + old
+    rest = len(recent) - done   # jobs posted over OLD_DAYS ago are never announced (alerts are for fresh jobs only); they are in the app
     if rest > 0:
         try:
-            send(f"📥 <b>{rest} more new job(s)</b> passed the AI check" + (f" ({old} posted over {OLD_DAYS} days ago)" if old else "")
-                 + ". Open FresherPilot to see them all, or send /jobs.")
+            send(f"📥 <b>{rest} more new job(s)</b> passed the AI check. Open FresherPilot to see them all, or send /jobs.")
         except Exception:  # noqa: BLE001
             pass
     return alerted
@@ -313,7 +318,8 @@ def _cloud_notify(job: dict[str, Any], v: dict[str, Any]) -> bool | None:
     try:
         res = _cloud_call("/api/notify", {"uid": visited.uid(job), "text": _job_text(job, v), "url": job.get("url") or "",
                                           "blog_url": job.get("blog_url") or "", "source": job.get("source") or "",
-                                          "keys": visited.keys(job)[2:]})
+                                          "keys": visited.keys(job)[2:], "title": str(job.get("title") or "")[:120],
+                                          "company": str(job.get("company") or "")[:80]})
         return bool(res.get("sent"))
     except Exception:  # noqa: BLE001
         return None
@@ -369,11 +375,15 @@ def cloud_sync(on_new: Callable[[], Any] | None = None) -> dict[str, int]:
         got = _cloud_call(f"/api/jobs?since={st['jobs_since']}").get("jobs") or []
         for row in got:
             st["jobs_since"] = max(st["jobs_since"], int(row.get("found_at") or 0))
+            src0 = str(row.get("id") or "").partition(":")[0]
+            if src0:   # when the cloud last FOUND a job of this board (every row, other cities too): a stalled board shows here
+                last_src = st.setdefault("last_src", {})
+                last_src[src0] = max(int(last_src.get(src0) or 0), int(row.get("found_at") or 0))
             if row.get("category") == "other_city":
                 continue
             source, _, jid = str(row["id"]).partition(":")
             job = {k: row.get(k) for k in ("title", "company", "location", "experience", "url", "blog_url", "posted",
-                                           "posted_days", "description", "work_type", "apply_mode")} | {"id": jid, "source": source, "skills": []}
+                                           "posted_days", "description", "work_type", "apply_mode")} | {"id": jid, "source": source, "skills": [], "found_by": "cloud"}
             # when the cloud found it, and the read's "posted in the last N min" window: the list then shows
             # "< 32 min ago" instead of a date-only "1 day ago" (LinkedIn / Indeed dates are UTC)
             if row.get("found_at"):
@@ -412,12 +422,13 @@ def cloud_sync(on_new: Callable[[], Any] | None = None) -> dict[str, int]:
     except Exception:  # noqa: BLE001 — marks are retried at the next sync
         pass
     users.write_atomic(_sync_path(), json.dumps(st))
+    SYNC_STATE["last_src"] = dict(st.get("last_src") or {})
     if added and on_new:
         on_new()
     return {"jobs": added, "actions": len(actions), "marks": pushed}
 
 
-_SOURCES = ("LinkedIn", "Naukri", "Indeed", "Telegram", "Careers", "Internshala", "Wellfound", "Cutshort")
+_SOURCES = ("LinkedIn", "Naukri", "Indeed", "Telegram", "Careers", "Internshala", "Wellfound", "Cutshort", "Freehire")
 
 
 def _push_marks(st: dict[str, Any]) -> int:
@@ -461,7 +472,10 @@ def _push_marks(st: dict[str, Any]) -> int:
         except Exception:  # noqa: BLE001
             return 0
 
-    sent = 0
+    try:
+        sent = _push_copies(st, marks, read("visited.json"))
+    except Exception:  # noqa: BLE001 - a failed copy push must not block the main marks
+        sent = 0
     for todo, cursor in ((seen_todo, "marks_at"), (applied_todo, "applied_at")):
         for i in range(0, len(todo), 300):
             chunk = todo[i:i + 300]
@@ -469,6 +483,57 @@ def _push_marks(st: dict[str, Any]) -> int:
             st[cursor] = chunk[-1][0]
             sent += len(chunk)
     return sent
+
+
+def _push_copies(st: dict[str, Any], marks: dict[str, tuple[str, str]], store: dict[str, Any]) -> int:
+    """The same job under ANOTHER id (LinkedIn + Indeed + Naukri copies, reposts): Telegram's alert carries one id, the app marked another.
+    Nov 20: 45 alerts of the day stayed "unmarked" although 9 of them were applied and 20 opened in the app under a sibling id.
+    Every recent cached job that shares a loose key (title+company / description hash) with a marked one gets the mark too.
+    Sent once per id (st["copies"]); "seen" is upgraded to "applied"; the cloud only fills alerts that are still unmarked."""
+    from datetime import datetime, timedelta, timezone
+
+    from fresherpilot.jobs import apify_jobs, visited
+
+    sent_before: dict[str, str] = st.setdefault("copies", {})
+    cut = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+    everything = (apify_jobs.load_cache_shared() or {}).get("jobs") or []
+    cache = [j for j in everything if str(j.get("first_seen") or "") >= cut]
+    if not cache:
+        return 0
+    by_uid = {visited.uid(j): j for j in everything if visited.uid(j) in marks}   # the marked originals may be older than the alerts
+    by_uid.update({visited.uid(j): j for j in cache})
+    applied_keys: dict[str, str] = {}
+    for uid, (ts, what) in marks.items():
+        if what == "applied" and uid in by_uid:
+            for k in visited.keys(by_uid[uid])[2:]:
+                applied_keys[k] = ts
+    out: list[list[Any]] = []
+    for j in cache:
+        uid = visited.uid(j)
+        if uid in marks or j.get("source") not in _SOURCES:
+            continue
+        ks = visited.keys(j)[1:]
+        what, ts = "", ""
+        if any(k in applied_keys for k in ks):
+            what, ts = "applied", next(applied_keys[k] for k in ks if k in applied_keys)
+        elif any(k in store for k in ks):
+            what, ts = "seen", str(next(store[k] for k in ks if k in store))
+        if not what or sent_before.get(uid) == what or (what == "seen" and sent_before.get(uid) == "applied"):
+            continue
+        try:
+            at = int(datetime.fromisoformat(ts).timestamp() * 1000)
+        except Exception:  # noqa: BLE001
+            at = 0
+        out.append([uid, what, at, str(j.get("title") or "")[:120], str(j.get("company") or "")[:80]])
+    for i in range(0, len(out), 300):
+        chunk = out[i:i + 300]
+        _cloud_call("/api/mark", {"marks": chunk}, timeout=40)
+        for m in chunk:
+            sent_before[m[0]] = m[1]
+    if len(sent_before) > 6000:   # keep the memory small: the oldest entries fall out
+        for k in list(sent_before)[:len(sent_before) - 4000]:
+            sent_before.pop(k, None)
+    return len(out)
 
 
 def _cloud_verdict(job: dict[str, Any], row: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -496,13 +561,22 @@ def _cloud_verdict(job: dict[str, Any], row: dict[str, Any]) -> dict[str, dict[s
     return {}  # not checked yet in the cloud: the laptop checks it
 
 
+SYNC_STATE: dict[str, Any] = {}   # last good cloud sync / last error (the page shows them as evidence, never a default "running")
+
+
 def cloud_loop(running: Callable[[], bool], on_new: Callable[[], Any] | None = None) -> None:
+    from fresherpilot.core import power
+
     while running():
+        if not power.is_on():   # paused: the cloud keeps reading and alerting; the laptop pulls nothing until it is on again
+            power.wait_on(30)
+            continue
         try:
             cloud_sync(on_new)
-        except Exception:  # noqa: BLE001 — offline / Worker hiccup: next time
-            pass
-        for _ in range(8):  # every 40 s (was 3 min): Easy Apply jobs close within the hour, so a new job must reach the app fast
+            SYNC_STATE["last_ok"] = time.time()
+        except Exception as exc:  # noqa: BLE001 — offline / Worker hiccup: next time (shown on the page with its time)
+            SYNC_STATE.update(last_error=str(exc)[:200], last_error_at=time.time())
+        for _ in range(4):  # every 20 s (was 40 s, before that 3 min): Easy Apply jobs close within the hour, so a new job must reach the app fast
             if not running():
                 return
             time.sleep(5)

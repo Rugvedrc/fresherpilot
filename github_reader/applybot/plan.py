@@ -37,12 +37,23 @@ _CORE = (
     "- Fill EVERY empty required field and every optional field the facts answer, in ONE plan, and END THE SAME PLAN with the click that moves on (never set the "
     "same field id twice in one plan; Save and Continue / Next / Continue; prefer them over 'Save as Draft'). Do not re-set fields that already hold the right value.\n"
     "- Read the page ERRORS and the HISTORY: fix the cause of an error instead of repeating the same click; never repeat an action that did not change the page.\n"
-    "- Facts only: NEVER invent employers, degrees, dates, years of employment, certifications, numbers, links or legal yes/no answers. A missing fact => ask. "
+    "- Facts only: NEVER invent employers, degrees, dates, years of employment, certifications, numbers, links or legal yes/no answers. The job posting's own "
+    "city / company / title are NOT facts about the candidate (never put them into his work history or education). A missing optional fact => leave the field empty. "
+    "Values already in the form (a saved portal profile, an earlier attempt) can be WRONG: compare every filled value with the facts and correct any that differ. A missing fact => ask. "
     "Identity documents and licences (passport, driving licence, visa, clearance) not in the facts: leave an optional one empty; for a required one use 'ask'. "
+    "Marketing: opt-ins for e-mail campaigns, newsletters, job alerts, SMS, talent-community messages are always NO / unticked (the application never needs them). "
     "Gender/diversity: the facts' diversity answers.\n"
+    "- LIST VALUES: choose only a row that MEANS the fact (the same thing written differently: a renamed city Chhatrapati Sambhajinagar = Aurangabad, "
+    "Bengaluru = Bangalore; B.E. = Bachelor of Engineering). A row that is merely SIMILAR is wrong (Kerala is not Karnataka, Master's is not Bachelor's, "
+    "Indiana is not India). If no row means the fact: a REQUIRED field takes 'Other' / 'Not listed' when the list offers it, otherwise use ask (say what "
+    "is missing); an OPTIONAL field stays empty. A list marked 'partial' was not read completely: give the fact's own text, the system searches the list. "
+    "Never repeat a value that did not work.\n"
     "- Apply ONLY to the job named in the GOAL. If the page shows a different job (another title), do NOT apply to it and do NOT pick one from 'all jobs' "
     "lists: go back to the goal job's own page, or stop with the reason.\n"
     "- Location / notification / cookie prompts on the page: allow location (or 'Not now' if there is no Allow), accept essential cookies, and carry on.\n"
+    "- HOW TO START: when the page offers several ways in, prefer 'Autofill / apply with resume' (upload the resume) over 'Use my last application', "
+    "over 'Apply as guest', over 'Apply manually'; never 'Save as draft'.\n"
+    "- Fields marked [no readable question] are never filled: you cannot know what they ask.\n"
     "- Click the final Submit only on the last review/submit page and only when no required field is empty. After a submit, read the page: 'done' only if "
     "it confirms the application was received; otherwise fix what it complains about.\n"
     "- Never click Cancel, Back, Delete, Withdraw, social sign-ins, ads. Sign-in / account creation are handled by the system, not by you.")
@@ -151,9 +162,12 @@ def page_view(snap: dict) -> str:
     for f in snap.get("fields", [])[:80]:
         val = (f.get("value") or "")
         val = "✓" if f.get("checked") else (val[:40] if val else "")
-        opts = f" | options: {[o[:70] for o in f['options'][:25]]}" if f.get("options") else ""
+        complete = f.get("kind") == "select" or f.get("options_complete")
+        opts = (f" | options{'' if complete else ' (partial: only the rows shown were read)'}: {[o[:70] for o in f['options'][:60]]}") if f.get("options") else ""
         flags = ("REQUIRED " if f.get("required") else "") + ("INVALID " if f.get("invalid") or f.get("error") else "")
-        out.append(f"  {f['id']} [{f['kind']}] {flags}'{f['label'][:90]}' | value: {val!r}{opts}")
+        sec = f" (section '{f['section'][:40]}', entry {int(f.get('entry') or 0) + 1})" if f.get("section") else ""
+        q = f"'{f['label'][:90]}'" if f.get("q_conf") != "none" else "[no readable question]"
+        out.append(f"  {f['id']} [{f['kind']}] {flags}{q}{sec} | value: {val!r}{opts}")
     out.append("BUTTONS / LINKS (id 'text'):")
     out += [f"  {b['id']} '{b['text'][:50]}'{' (disabled)' if b.get('disabled') else ''}" for b in snap.get("buttons", [])[:40]]
     out.append("PAGE TEXT: " + re.sub(r"\s+", " ", snap.get("text", ""))[:900])
@@ -166,7 +180,8 @@ def history_text(mem: dict[str, Any], n: int = 8) -> str:
 
 
 def ask_ai(ai, job: dict, profile: dict, mem: dict[str, Any], snap: dict) -> dict | None:
-    user = (f"GOAL: apply to '{job.get('title', '')}' at '{job.get('company', '')}'.\n\nCANDIDATE FACTS:\n{facts_text(profile, 3500 if needs_resume(snap) else 0)}\n\n"
+    user = (f"CANDIDATE FACTS:\n{facts_text(profile, 3500)}\n\n"
+            f"GOAL: apply to '{job.get('title', '')}' at '{job.get('company', '')}'.\n\n"
             f"PORTAL MEMORY: facts={json.dumps(mem['facts'], ensure_ascii=False)[:700]}; your notes: {mem.get('notes', '(none)')}\n\n"
             f"FILES: the candidate's resume (PDF) IS available. To attach it use do=upload with the id of the resume/CV file field (any 'Attach resume / Upload CV' control). "
             f"Never ask for the resume or say you are waiting for it.\n"
@@ -174,12 +189,13 @@ def ask_ai(ai, job: dict, profile: dict, mem: dict[str, Any], snap: dict) -> dic
             f"role, else 'Fresher'; 'LinkedIn/portfolio' left empty if not in the facts and optional; 'how did you hear' = 'Company website' / 'Job board'; "
             f"a required free-text with no fact = a short honest line from his real projects. EXPERIENCE fields: a NUMBER of years/months with a tool or in a role he has "
             f"not worked in professionally = 0 (if the page rejects 0, type 1); a text box asking for his experience = 'Fresher, no full-time experience yet; hands-on with "
-            f"<that skill> through projects and internships, eager to learn on the job'; never leave a required experience field empty and never ask the owner. SALARY / CTC / "
-            f"notice numbers: current CTC 0, expected as in the facts; if the page refuses 0 use 1. When the page shows an error on a field after your answer, change the "
-            f"value in the direction the error asks (end date equal to start date -> end = one month later; value too low -> next higher) instead of repeating it. Use ask ONLY for a one-time secret/code or a fact that cannot be guessed (e.g. a government ID).\n\n"
+            f"<that skill> through projects and internships, eager to learn on the job'. SALARY: follow the SALARY RULE in the facts (current = 1, expected as in the facts). "
+            f"When the page shows an error on a field after your answer, change the value in the direction the error asks (end date equal to start date -> end = one month "
+            f"later; value too low -> next higher) instead of repeating it. Use ask for a REQUIRED fact that is not in the facts and is not one of these defaults "
+            f"(a government ID, a reference's details, a date or number the facts do not hold): never make one up.\n\n"
             f"HISTORY:\n{history_text(mem)}\n\nCURRENT PAGE:\n{page_view(snap)}")
     try:
-        res = ai(build_system(snap), user, SCHEMA)
+        res = ai(SYSTEM, user, SCHEMA)   # one fixed system text + facts first = the same prefix on every call (prompt cache)
     except Exception:  # noqa: BLE001
         return None
     item = res[0] if isinstance(res, list) and res else None
@@ -193,10 +209,91 @@ BLOCKED = re.compile(r"cancel|back|delete|withdraw|discard|remove|google|faceboo
 MOVE_BTN = re.compile(r"^(save and continue|save & continue|continue|next|next step|save and next|proceed|review|submit( (my )?application)?|send application|finish)$", re.I)
 
 
-def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None) -> list[dict]:
+_FACT_LABEL = re.compile(r"\b(country|region code|phone code|country code|state|province|location|city|company|employer|organi[sz]ation|school|university|college|institution|field of study|major|job title|position title)\b", re.I)
+_NEUTRAL = {"fresher", "n/a", "na", "none", "not applicable", "nil", "-"}
+
+
+def _in_facts(value: str, facts: str) -> bool:
+    """Every word of a short factual value must appear in the candidate's own facts / resume (nothing the job posting happens to say)."""
+    words = re.findall(r"[a-z0-9]{3,}", value.lower())
+    return not words or all(w in facts for w in words)
+
+
+def _heal_id(i: str, table: dict, names) -> str:
+    """The AI sometimes names an element ("email", "send", "Country") instead of giving its id. Resolve it to the ONE element whose label / name / text says
+    the same (whole-word or containment), else '' (then the action is refused as before). Never guesses between several."""
+    if i in table or not i:
+        return i
+    key = re.sub(r"[^a-z0-9]+", " ", str(i).lower()).strip()
+    if not key:
+        return ""
+    exact = [k for k, o in table.items() if key in {re.sub(r"[^a-z0-9]+", " ", str(n).lower()).strip() for n in names(o) if n}]
+    if len(exact) == 1:
+        return exact[0]
+    loose = [k for k, o in table.items() if any(len(key) >= 3 and (key in re.sub(r"[^a-z0-9]+", " ", str(n).lower()) or (len(str(n)) >= 3 and re.sub(r"[^a-z0-9]+", " ", str(n).lower()).strip() in key)) for n in names(o) if n)]
+    return loose[0] if len(loose) == 1 else ""
+
+
+_EDU_SEC = re.compile(r"educat|school|universit|college|academic|qualification|degree", re.I)
+_WORK_SEC = re.compile(r"experience|employment|work history|career history|previous (job|employer)|professional", re.I)
+_ENTRY_KEY = [   # (label regex, education key, experience key)
+    (re.compile(r"school|universit|college|institut", re.I), "institution", None),
+    (re.compile(r"company|employer|organi[sz]ation", re.I), None, "employer"),
+    (re.compile(r"job title|position|designation|role title|^title$", re.I), None, "title"),
+    (re.compile(r"\b(location|city)\b", re.I), "location", "location"),
+]
+
+
+def entry_fact(f: dict, profile: dict | None) -> tuple[bool, str]:
+    """(applies, expected value) for a field inside a repeated education / work block: entry k must hold profile entry k's own fact, never
+    another entry's (the first college / the home city written into every block: Nov 24 audit). applies=False = not such a field."""
+    if not profile or not f.get("section"):
+        return False, ""
+    sec = f["section"]
+    kind = "edu" if _EDU_SEC.search(sec) else "work" if _WORK_SEC.search(sec) else ""
+    if not kind:
+        return False, ""
+    for rx, ek, wk in _ENTRY_KEY:
+        if rx.search(f.get("label") or ""):
+            key = ek if kind == "edu" else wk
+            if not key:
+                return False, ""
+            rows = (profile.get("education") if kind == "edu" else profile.get("experience")) or []
+            k = int(f.get("entry") or 0)
+            return True, str((rows[k] if k < len(rows) else {}).get(key) or "")
+    return False, ""
+
+
+def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None, facts: str = "", city: str = "", profile: dict | None = None) -> list[dict]:
     """Keep only the actions that are possible and safe; drop the rest (reasons are logged by the caller)."""
+    from . import entry
+    from .choose import same_choice
+
     fields = {f["id"]: f for f in snap.get("fields", [])}
     buttons = {b["id"]: b for b in snap.get("buttons", [])}
+    best_entry = entry.best([b for b in snap.get("buttons", []) if not BLOCKED.search(b.get("text", ""))])
+    for a in plan["actions"]:   # a lower-ranked way in (Apply manually) while a better one is on the page (Autofill with resume): the better one
+        b = buttons.get(a.get("id")) if a.get("do") == "click" else None
+        if b and best_entry and b["id"] != best_entry["id"] and entry.rank(b["text"]) < 99 and entry.rank(best_entry["text"]) < entry.rank(b["text"]):
+            if feedback is not None:
+                feedback.append(f"'{b['text'][:30]}' replaced by the better way in '{best_entry['text'][:30]}'")
+            a["id"] = best_entry["id"]
+    for a in plan["actions"]:   # a tick aimed at something that is not a checkbox (a file box, a text box) means the ONE unticked checkbox on the page
+        if a.get("do") == "tick" and fields.get(a.get("id")) and fields[a["id"]]["kind"] not in ("checkbox", "radio"):
+            boxes = [k for k, f in fields.items() if f["kind"] == "checkbox" and not f.get("checked")]
+            if len(boxes) == 1:
+                a["id"] = boxes[0]
+    for a in plan["actions"]:   # an element named instead of id'd is resolved to the one it means (Quest Global chat, Allstate: "email", "send", "country")
+        if a.get("do") in ("set", "tick", "upload") and a.get("id") not in fields:
+            h = _heal_id(str(a.get("id", "")), fields, lambda f: [f.get("label"), f.get("name"), f.get("placeholder"), f.get("autocomplete")])
+            lone = [k for k, f in fields.items() if f["kind"] not in ("file", "checkbox", "radio")]
+            h = h or (lone[0] if len(lone) == 1 and a.get("do") == "set" else "")   # a chat box: ONE input takes every answer in turn
+            if h:
+                a["id"] = h
+        elif a.get("do") == "click" and a.get("id") not in buttons:
+            h = _heal_id(str(a.get("id", "")), buttons, lambda b: [b.get("text")])
+            if h:
+                a["id"] = h
     required_empty = [f for f in snap.get("fields", []) if f.get("required") and not f.get("value") and not f.get("checked") and f["kind"] not in ("file",)]
     out: list[dict] = []
     seen_set: set[str] = set()
@@ -209,8 +306,32 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None) 
             seen_set.add(i)
         if do in ("set", "tick", "upload"):
             f = fields.get(i)
+            ok_e, want_e = entry_fact(f, profile) if (f and do == "set") else (False, "")
             if not f or (do == "set" and not str(a.get("value", "")).strip()):
                 a["_drop"] = "unknown field or empty value"
+            elif do in ("set", "tick") and f.get("q_conf") == "none":
+                a["_drop"] = "the field's question cannot be read: not filling it by guessing"
+            elif ok_e and not want_e:
+                a["_drop"] = f"'{f['label'][:30]}' of entry {int(f.get('entry') or 0) + 1} in '{f.get('section', '')[:30]}': the profile has no such fact"
+            elif ok_e and not same_choice(str(a.get("value", "")), want_e):
+                a["value"] = want_e   # entry k of a repeated block gets profile entry k's own value, never another entry's
+                if feedback is not None:
+                    feedback.append(f"'{f['label'][:30]}' (entry {int(f.get('entry') or 0) + 1}) must be {want_e[:40]!r}")
+            elif (do == "set" and f["kind"] in ("text", "textarea", "combo", "number") and not f["label"].strip() and not f.get("placeholder")
+                  and not f.get("autocomplete") and len([g for g in fields.values() if not g["label"].strip()]) >= 2):
+                # several controls with NO name at all: values would be assigned by position and land in the wrong boxes (Jansoft Zoho form, Nov 23: the phone went
+                # into Email, an employer into State). Never fill what cannot be identified.
+                a["_drop"] = "this field has no label: cannot tell what it is, not filling it"
+                if feedback is not None and "no label" not in " ".join(feedback):
+                    feedback.append("some fields have no readable label; do not fill them by guessing")
+            elif (do == "set" and facts and f["kind"] in ("text", "combo", "select") and _FACT_LABEL.search(f["label"]) and len(str(a.get("value", ""))) <= 80
+                  and str(a.get("value", "")).strip().lower() not in _NEUTRAL and not _in_facts(str(a.get("value", "")), facts)):
+                # Nov 20: "Location: Hyderabad, India" was written into the candidate's work history: the JOB's city, not in his facts. Never invent a fact:
+                # an optional field stays empty; a required location falls back to the candidate's own city.
+                if f.get("required") and city and re.search(r"location|city", f["label"], re.I):
+                    a["value"] = city
+                else:
+                    a["_drop"] = f"'{str(a.get('value'))[:30]}' is not in the candidate's facts (would be invented)"
             elif do == "tick" and str(a.get("value", "")).lower() in ("true", "yes", "1", "checked") and not supported(f["label"]):
                 a["_drop"] = "the resume does not support ticking this"
             elif do == "upload" and f["kind"] != "file":
@@ -219,6 +340,9 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None) 
             b = buttons.get(i)
             if not b or b.get("disabled"):
                 a["_drop"] = "unknown or disabled button"
+                if feedback is not None:   # tell the AI what CAN be clicked (a chat asking Yes / No while it kept pressing a greyed-out Send: Quest Global, Nov 23)
+                    usable = [x["text"][:24] for x in snap.get("buttons", []) if not x.get("disabled") and x.get("text", "").strip() and not BLOCKED.search(x["text"])][:10]
+                    feedback.append(f"that button is not clickable now ({(b or {}).get('text', 'unknown id')!r}); clickable buttons: {usable}. If a question is waiting, answer it with one of them")
             elif BLOCKED.search(b["text"]):
                 a["_drop"] = f"'{b['text']}' is not allowed"
             elif MOVE_BTN.match(b["text"].strip()) and required_empty:
@@ -228,6 +352,16 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None) 
                     a["_drop"] = "required fields still empty: " + ", ".join(f["label"][:30] for f in left[:5])
                     if feedback is not None:
                         feedback.append(a["_drop"])
+        if do == "click" and not a.get("_drop") and snap.get("errors") and MOVE_BTN.match(buttons[i]["text"].strip()):
+            # The page is SHOWING errors: never press Next / Save / Submit on top of them (owner, Nov 23: "understand the error, don't rush to the next step").
+            # Only when this same plan first changes something (a field is set / ticked / uploaded) may the button follow.
+            changed = [x for x in out if x.get("do") in ("set", "tick", "upload")]
+            if not changed:
+                a["_drop"] = "the page shows errors; fix them first: " + " | ".join(e[:90] for e in snap["errors"][:3])
+                if feedback is not None:
+                    bad = [f["label"][:30] for f in snap.get("fields", []) if (f.get("invalid") or f.get("error")) and f["label"].strip()][:6]
+                    feedback.append("do NOT press the button while errors are shown. Read them: " + " | ".join(e[:120] for e in snap["errors"][:4])
+                                    + (f". Fields marked invalid: {bad}" if bad else "") + ". Change exactly the field each error names, then press the button.")
         if not a.get("_drop"):
             out.append(a)
         else:

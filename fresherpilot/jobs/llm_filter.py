@@ -58,31 +58,21 @@ ALLOWED_ROLES = {"software_development", "ai_ml_data", "devops_sre_cloud", "qa_a
 
 # Compact prompt: every rule of the long version, about half the tokens. Answers use short keys
 # (mapped back to the full names below), which cuts output tokens without changing meaning.
-SYSTEM_PROMPT = """Extract facts from job listings, literally; don't guess. Used to match FULL-TIME jobs to a candidate.
+SYSTEM_PROMPT = """Extract facts from job listings literally; don't guess. Used to match FULL-TIME jobs to a candidate.
 
-Per job return:
+Per job:
 emp: ft|intern|intern_ft|contract|part|freelance|unclear
- intern/intern_ft = the ROLE is an internship/apprenticeship/stipend or unpaid training ("6-month internship then full-time", "internship duration", "PPO").
- NEVER intern/intern_ft unless the post contains intern, internship, apprentice, stipend or unpaid. Trainee/Graduate Engineer Trainee/"for new graduates" without those words = ft (e.g. "Engineer (Trainee), 7 LPA, 0-2 years" -> ft).
- Asking for prior internship experience is still ft.
-yrs: minimum years of experience REQUIRED (number) or null if never stated.
- Use JD + platform field; lower bound of a range ("3-5"->3; "1+","1-3","min 1 year"->1; "0-2"->0; "6 months"->0.5).
- Several: the main/overall one ("5+ overall, 2+ in ML"->5).
- Degree-dependent: the candidate has ONLY a bachelor's (B.E.), so use the bachelor's requirement, never the MS/PhD one ("BS and 5-8 years / MS and 3-6 / PhD and 0-3" -> 5).
- Ignore company age, "preferred/nice to have", "up to N years". Naukri field often starts at 0 by default; a higher JD minimum wins.
+ intern/intern_ft = the ROLE is an internship/apprenticeship/stipend/unpaid training ("6-month internship then full-time", "PPO"). Only if the post says intern, internship, apprentice, stipend or unpaid; Trainee/Graduate Engineer Trainee/"for new graduates" alone = ft ("Engineer (Trainee), 7 LPA, 0-2 years" -> ft). Asking for prior internship experience = ft.
+yrs: minimum years of experience REQUIRED (number), null if never stated. JD + platform field; lower bound of a range ("3-5"->3; "1+","1-3","min 1 year"->1; "0-2"->0; "6 months"->0.5). Several: the main/overall one ("5+ overall, 2+ in ML"->5). The candidate has ONLY a bachelor's: use its requirement, never MS/PhD ("BS and 5-8 / MS and 3-6 / PhD and 0-3" -> 5). Ignore company age, "preferred/nice to have", "up to N". Naukri's field often defaults to 0: a higher JD minimum wins.
 fresh: true if the post says freshers / new grads / 0 years / no experience needed / entry-level can apply, in ANY wording, OR says skills, projects, portfolio or internships can replace the listed experience (even when it lists e.g. 3-5 years). false if it says freshers need not apply or never mentions it.
-pg: true ONLY if the post REQUIRES a master's degree or PhD/doctorate (M.Tech/MS/MSc/MBA/M.E./PhD "required", "must have"; "Master's or PhD" with no bachelor's option). false if only preferred / "or equivalent" / a bachelor's is enough / degree not mentioned.
-sen (title/level words ONLY, never from years): entry|mid|senior|lead|unclear
- mid = II/III/SDE-2/L3/"experienced". senior = senior/sr/staff/principal/architect. lead = lead/manager/head/director/VP/AVP/CTO.
- Associate/Junior/Graduate/Trainee/Engineer I/SDE-1 = entry. No level words = unclear.
+pg: true ONLY if the post REQUIRES a master's/PhD (M.Tech/MS/MSc/MBA/M.E./PhD "required", "must have"; "Master's or PhD" with no bachelor's option). false if preferred / "or equivalent" / bachelor's enough / not mentioned.
+sen (title/level words ONLY, never years): entry|mid|senior|lead|unclear
+ mid = II/III/SDE-2/L3/"experienced". senior = senior/sr/staff/principal/architect. lead = lead/manager/head/director/VP/AVP/CTO. entry = Associate/Junior/Graduate/Trainee/Engineer I/SDE-1. No level words = unclear.
 role (by actual duties, not keywords): dev|aiml|devops|qa_auto|qa_manual|support|bpo|sales|non_sw|other
- dev = writes code/builds software (backend/frontend/full-stack/mobile/embedded/forward-deployed who code).
- aiml = ML/AI/GenAI/LLM/NLP engineering, data science, data engineering. devops = DevOps/SRE/cloud. qa_auto = test automation.
- support = tickets/application/production/IT support/helpdesk (even with scripting). bpo = voice/non-voice process, calls, customer service.
- sales = sales/pre-sales/BD/marketing. non_sw = electrical/mechanical/civil/hardware/RF/CAD/field service.
+ dev = writes code/builds software (backend/frontend/full-stack/mobile/embedded/forward-deployed who code), even at a BPO/sales company. aiml = ML/AI/GenAI/LLM/NLP engineering, data science, data engineering. devops = DevOps/SRE/cloud. qa_auto = test automation.
+ support = tickets/application/production/IT support/helpdesk (even with scripting). bpo = voice/non-voice process, calls, customer service. sales = sales/pre-sales/BD/marketing. non_sw = electrical/mechanical/civil/hardware/RF/CAD/field service.
  other = HR/finance/content/data entry/annotation/operations/product or project mgmt/non-coding analysts.
- A developer job at a BPO/sales company is still dev.
-ev: short exact quote that gave yrs; when fresh is true and yrs>=1, the quote that welcomes freshers instead ("" if none). why: what the role is, max 12 words, no fit judgement."""
+ev: exact quote (max 10 words) that gave yrs; if fresh is true and yrs>=1, the quote welcoming freshers ("" if none). why: what the role is, max 8 words, no fit judgement."""
 
 _EMP = {"ft": "full_time", "intern": "internship", "intern_ft": "internship_then_full_time", "contract": "contract",
         "part": "part_time", "freelance": "freelance", "unclear": "unclear"}
@@ -298,11 +288,21 @@ def decide(facts: dict[str, Any], job: dict[str, Any]) -> tuple[str, str]:
 # ---------------------------------------------------------------- cache
 
 def _read_disk() -> dict[str, dict[str, Any]]:
-    try:
-        p = _cache_path()
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    except json.JSONDecodeError:
-        return {}
+    """The verdict file. A file that cannot be parsed is read again (another process may be swapping it in) and then RAISES: treating it as
+    empty and saving afterwards would have wiped every verdict."""
+    import orjson
+
+    p = _cache_path()
+    for attempt in range(3):
+        if not p.exists():
+            return {}
+        try:
+            return orjson.loads(p.read_bytes())
+        except orjson.JSONDecodeError:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+    return {}
 
 
 def _cache_path() -> Path:
@@ -340,16 +340,50 @@ def _load_cache() -> dict[str, dict[str, Any]]:
 
 def _update_cache(add: dict[str, dict[str, Any]] | None = None, remove: list[str] | None = None) -> None:
     """Merge changes into the file on disk, so two processes never overwrite each other."""
+    import orjson
+
     with _lock:
-        data = _read_disk()
+        p = _cache_path()
+        hit = _caches.get(str(p))
+        # Our copy in memory is current when nobody else wrote the file since: merge into it (re-reading and re-parsing the whole
+        # 15 MB file for every AI batch held the GIL ~0.3 s and stalled the page: Nov 24 audit). Another writer -> read the disk first.
+        data = hit[1] if hit is not None and hit[0] == _mtime() else _read_disk()
         data.update(add or {})
         for key in remove or []:
             data.pop(key, None)
-        p = _cache_path()
         from fresherpilot.core import users
 
-        users.write_atomic(p, json.dumps(data, indent=1, ensure_ascii=False))
+        users.write_atomic(p, orjson.dumps(data).decode("utf-8"))   # compact: ~3x faster than json.dumps(indent=1)
         _caches[str(p)] = (_mtime(), data)
+
+
+def prune(keep: set[str]) -> dict[str, Any]:
+    """Verdicts of jobs that are no longer in the live list (archived, expired) move to users/<id>/archive/verdicts_<date>.json.gz.
+    91% of the 52k verdicts belonged to no live job (Nov 24): every write rewrote them. Called after the archive run."""
+    import gzip
+    import orjson
+    from datetime import date
+
+    from fresherpilot.core import users
+
+    if len(keep) < 50:   # the live list failed to load: never prune on that
+        return {"pruned": 0, "kept": len(keep)}
+    with _lock:
+        data = _load_cache()
+        old = {k: v for k, v in data.items() if k not in keep}
+        if len(old) < 500:
+            return {"pruned": 0, "kept": len(data)}
+        d = users.path("archive")
+        d.mkdir(parents=True, exist_ok=True)
+        out = d / f"verdicts_{date.today().isoformat()}.json.gz"
+        prev = orjson.loads(gzip.decompress(out.read_bytes())) if out.exists() else {}
+        prev.update(old)
+        out.write_bytes(gzip.compress(orjson.dumps(prev)))
+        live = {k: v for k, v in data.items() if k in keep}
+        p = _cache_path()
+        users.write_atomic(p, orjson.dumps(live).decode("utf-8"))
+        _caches[str(p)] = (_mtime(), live)
+    return {"pruned": len(old), "kept": len(live), "file": out.name}
 
 
 def forget(jobs: list[dict[str, Any]]) -> None:
@@ -486,6 +520,14 @@ def nvidia_key_count() -> int:
     return len(dict.fromkeys(_split_keys(users.key("NVIDIA_API_KEY"))))
 
 
+def laptop_key_numbers(n: int) -> list[int]:
+    """1-based Groq key numbers reserved for the laptop (FP_GROQ_LAPTOP_KEYS="3,4"), [] when no split is set."""
+    import os
+
+    raw = os.getenv("FP_GROQ_LAPTOP_KEYS", "")
+    return [int(x) for x in re.findall(r"\d+", raw) if 1 <= int(x) <= n] if raw else []
+
+
 def use_key(index: int, prefer: str = "groq") -> None:
     """Make this thread start with key number `index` (0-based) of `prefer` ("groq" / "nvidia"); the other
     keys and the other provider stay as fallback."""
@@ -493,24 +535,49 @@ def use_key(index: int, prefer: str = "groq") -> None:
     _prefer.set(prefer)
 
 
-def _client() -> _Pool:
-    from groq import Groq
+_API_OBJS: dict[tuple[str, str], Any] = {}
+_api_lock = threading.Lock()
 
+
+def _api(provider: str, key: str) -> Any:
+    """One reusable API client per (provider, key). Building them per call cost a TLS context (CA bundle load) each,
+    7 per _client() call x every batch x every worker: ~1 CPU core and event-loop stalls of 1-3 s (Nov 26; /api/jobs took 227 s)."""
+    hit = _API_OBJS.get((provider, key))
+    if hit is not None:
+        return hit
+    with _api_lock:
+        hit = _API_OBJS.get((provider, key))
+        if hit is None:
+            if provider == "groq":
+                from groq import Groq
+
+                hit = Groq(api_key=key, max_retries=0, timeout=120)
+            else:
+                from openai import OpenAI
+
+                hit = OpenAI(api_key=key, base_url=NVIDIA_BASE, max_retries=0, timeout=NVIDIA_TIMEOUT)
+            _API_OBJS[(provider, key)] = hit
+    return hit
+
+
+def _client() -> _Pool:
     from fresherpilot.core import users
 
     entries: list[tuple[str, str, Any, list[str]]] = []
-    for i, key in enumerate(dict.fromkeys(_split_keys(users.key("GROQ_API_KEY"))), 1):
-        entries.append((f"groq{i}", "groq", Groq(api_key=key, max_retries=0, timeout=120), MODELS))
+    # Optional key split (Nov 24 audit: laptop applying and cloud job checks drained ONE shared Groq quota, so apply runs fell to slow NVIDIA).
+    # FP_GROQ_LAPTOP_KEYS=3,4 in .env = the laptop uses keys 3 and 4 FIRST (the rest stay its fallback); `python cloud/deploy.py` then gives
+    # the cloud only the other keys. Unset = every key, as before.
+    keys = list(dict.fromkeys(_split_keys(users.key("GROQ_API_KEY"))))
+    mine = laptop_key_numbers(len(keys))
+    for i in (mine + [n for n in range(1, len(keys) + 1) if n not in mine]):
+        entries.append((f"groq{i}", "groq", _api("groq", keys[i - 1]), MODELS))
     if entries:
         off = _key_offset.get() % len(entries)
         entries = entries[off:] + entries[:off]
     nvidia = _split_keys(users.key("NVIDIA_API_KEY"))
     if nvidia:
-        from openai import OpenAI
-
         for i, key in enumerate(dict.fromkeys(nvidia), 1):
-            entries.append((f"nvidia{i}", "nvidia", OpenAI(api_key=key, base_url=NVIDIA_BASE, max_retries=0,
-                                                         timeout=NVIDIA_TIMEOUT), NVIDIA_MODELS))
+            entries.append((f"nvidia{i}", "nvidia", _api("nvidia", key), NVIDIA_MODELS))
     nv = [e for e in entries if e[1] == "nvidia"]
     if len(nv) > 1:  # parallel workers start on different NVIDIA keys too (each key has its own per-minute limit)
         off = _key_offset.get() % len(nv)
@@ -626,10 +693,10 @@ def _create(client, messages: list[dict[str, str]], schema: dict[str, Any] | Non
     groq_main = model_major(groq, lambda e: [m for m in (models or e[3]) if m not in late])
     groq_late = model_major(groq, lambda e: [m for m in (models or e[3]) if m in late])
     nv_order = model_major(nvidia, lambda e: e[3])
-    if (prefer or _prefer.get()) == "nvidia" and nv_order:
+    if (prefer or _prefer.get()) == "nvidia" and nv_order:   # an explicit PREFERENCE (the second look uses another model family on purpose)
         order = nv_order + groq_main + groq_late
-    else:
-        order = groq_main + nv_order + groq_late
+    else:   # NVIDIA is the ULTIMATE fallback (owner, Nov 23: unlimited tokens there): every Groq key and model first, then NVIDIA
+        order = groq_main + groq_late + nv_order
     for _round in range(10):
         for label, provider, api, wanted in order:
             result = _create_one(api, provider, label, messages, schema, name, wanted, effort)
@@ -756,14 +823,15 @@ def _nvidia_extra(model: str) -> dict[str, Any]:
     return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}} if model.startswith("nvidia/nemotron") else {}
 
 
-def ask_json(prompt: str, max_tokens: int = 1500) -> dict[str, Any]:
-    """A small free-form JSON question, using the smallest model of whichever key has quota."""
+def ask_json(prompt: str, max_tokens: int = 1500, largest_first: bool = False) -> dict[str, Any]:
+    """A small free-form JSON question, using the smallest model of whichever key has quota
+    (`largest_first`: the strongest model first, for writing that others read, e.g. a tailored resume)."""
     from fresherpilot.core import users  # noqa: F401 — keys come from the current user
 
     pool = _client()
     messages = [{"role": "user", "content": prompt}]
     for label, provider, api, models in pool.entries:
-        for model in reversed(models):  # smallest first: these tasks are easy
+        for model in (models if largest_first else reversed(models)):  # smallest first: these tasks are easy
             if time.time() - _exhausted.get(_quota_key(model, label), 0) < _EXHAUSTED_FOR:
                 continue
             kwargs: dict[str, Any] = {"model": model, "messages": messages, "response_format": {"type": "json_object"},
@@ -1064,16 +1132,15 @@ CANDIDATE: {p.get("summary")} Skills: {skills}
 
 Per job:
 stack: the 2-4 main technologies.
-code: true only if the main work is writing code/building software or ML systems. False for BPO "backend process", data entry, labelling/annotation, AI-training content writing, Excel/BI analysts, support, sales, machine operation (CNC/VMC "programmer").
- Campus / mass hiring drives for engineer or programmer roles (Infosys SE/SP/DSE, TCS NQT, Wipro, Accenture ASE, Capgemini, Cognizant GenC...) are coding roles: code=true, fit=partial (strong if they name AI/ML/data tracks).
+code: true only if the main work is writing code/building software or ML systems. False for BPO "backend process", data entry, labelling/annotation, AI-training content writing, Excel/BI analysts, support, sales, machine operation (CNC/VMC "programmer"). Campus/mass hiring drives for engineer/programmer roles (Infosys SE/SP/DSE, TCS NQT, Wipro, Accenture ASE, Capgemini, Cognizant GenC...) are coding: code=true, fit=partial (strong if they name AI/ML/data tracks).
 {_fit_rules(p)}
-why: max 12 words, main stack + why."""
+why: max 8 words, main stack + why."""
 
 
 _OWNER_FIT_RULES = """fit: strong = AI/ML/GenAI/LLM/NLP/CV engineering, data science, or Python backend/API.
  partial = software/backend/data/DevOps/cloud where Python, SQL/data, ML or AWS/Docker is a REAL part of the work, or no stack is fixed (generic SDE, "any language", trainee programs). Python as one accepted option = partial.
  none = main stack is one the candidate doesn't use: Java/Spring, .NET/C#, PHP, Go, Ruby, JS-only frontend (React/Angular/Vue/TypeScript/Next.js), Node/MERN-only, mobile (Android/iOS/Flutter/React Native), embedded C/C++, game dev, Salesforce/SAP/Zoho/ServiceNow, RPA, Power BI/Tableau-only, SAS/R, manual testing. Generic titles ("Associate Software Engineer", "Full Stack Developer") with such a stack are none.
- EXCEPTION: a job whose title or main work is AI / ML / GenAI / LLM / agents ("AI Engineer", "Forward Deployed Engineer" building AI) is partial at least, even if the app code is TypeScript/Node/Java: the AI work is the job. none only when "AI" is just a buzzword."""
+ EXCEPTION: a job whose title or main work is AI/ML/GenAI/LLM/agents ("AI Engineer", "Forward Deployed Engineer" building AI) is partial at least, even if the app code is TypeScript/Node/Java. none only when "AI" is just a buzzword."""
 
 
 def _fit_rules(p: dict[str, Any]) -> str:
@@ -1149,12 +1216,7 @@ def judge_fit(jobs: list[dict[str, Any]], progress: Callable[[int, int], None] |
 
 # Audit (Nov 2026, 220 rejected jobs re-judged): this step made most of the wrong rejections (3 of 20 fit
 # rejections were good jobs, the other steps 0-1 of 10-20). So every fit rejection gets a second, careful look.
-_SECOND_LOOK = """Second look. A quick check said this job does NOT fit the candidate. Read the WHOLE post carefully
-(duties, required skills, tech stack, who it is for). Keep it (fit strong/partial, code=true) if the real work uses the
-candidate's skills or is an entry-level software/AI/data role open to their stack; reject only if the main stack or the
-work clearly isn't theirs. The "none" stacks above stay rejected even on a second look (e.g. RPA/Automation Anywhere/UiPath,
-SAP, Salesforce, Java-only, .NET-only, frontend-only, mobile) unless Python/ML is a real part of the daily work.
-Same output as before."""
+_SECOND_LOOK = """Second look: a quick check said this job does NOT fit. Read the WHOLE post (duties, required skills, stack, who it is for). Keep it (fit strong/partial, code=true) if the real work uses the candidate's skills or is an entry-level software/AI/data role open to their stack; reject only if the main stack or work clearly isn't theirs. The "none" stacks above stay rejected (RPA/UiPath, SAP, Salesforce, Java-only, .NET-only, frontend-only, mobile) unless Python/ML is a real part of the daily work. Same output."""
 
 
 def _second_looks(client, batch: list[dict[str, Any]], results: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
@@ -1213,9 +1275,9 @@ INTERN_SCHEMA = {
     "additionalProperties": False,
 }
 INTERN_PROMPT = """Each job asks for about 1 year of experience. Does INTERNSHIP experience count toward it?
-counts=true only if the text says so: "including internships", "internship or full-time", "1 year of experience (internship counts)", or the requirement itself is internship experience.
-counts=false if it asks for professional / full-time / industry / work experience, says internships don't count, or never says internships count (a mention of the company's own internship program doesn't count).
-ev: the deciding words, max 15 words."""
+counts=true only if the text says so ("including internships", "internship or full-time", "1 year (internship counts)") or the requirement itself is internship experience.
+counts=false if it asks for professional/full-time/industry/work experience, says internships don't count, or never says they count (the company's own internship program doesn't).
+ev: the deciding words, max 10 words."""
 
 
 def intern_key(job: dict[str, Any]) -> str:

@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from . import actions as act
-from . import brain, cloud, mail
+from . import brain, cloud, mail, plancache
 from .answers import match_option, resolve
 from .classify import APPLY_WORDS, CREATE_BTN, FINAL, NEXT, classify
 from .snap import locate, snapshot, state_key
@@ -48,11 +48,21 @@ def file_slot_is_resume(f: dict) -> bool:
     return True  # unnamed slot ("Attach"): the resume
 
 
+def f_label(fields: dict, i: str) -> str:
+    return (fields.get(i) or {}).get('label', 'file')[:40] or 'file'
+
+
 class Run:
     def __init__(self, ctx, job: dict, profile: dict, accounts: list[str], resume_path: str, dry: bool):
         self.ctx, self.job, self.profile, self.accounts = ctx, job, profile, set(accounts)
         self.resume, self.dry = resume_path, dry
         self.page = ctx.new_page()
+        for stale in list(ctx.pages):   # tabs a persistent profile restores (new-tab page, about:blank): closed now that our own tab exists
+            try:
+                if stale != self.page and not re.match(r"^https?://", stale.url or ""):
+                    stale.close()
+            except Exception:  # noqa: BLE001
+                pass
         self.steps: list[str] = []
         self.created: set[str] = set()      # domains where an account was created in this run
         self.tried_signin: set[str] = set()
@@ -65,6 +75,9 @@ class Run:
         self._act = ""          # the action just taken, described for the history
         self._prev = ("", "")   # (page description, state key) before that action
         self.ai_steps = 0
+        from . import choose as _choose
+        _choose.set_facts(profile)   # strings a cut-short answer can be widened to (the full institution name...)
+        act.LEDGER = _choose.Ledger()
 
     # ------------------------------------------------------------------ helpers
     def log(self, msg: str) -> None:
@@ -72,24 +85,41 @@ class Run:
         self.steps.append(line)
         print("   " + line, flush=True)
 
+    def _real_pages(self) -> list:
+        """Open tabs that show a real web page. Chrome's own pages (new-tab page, about:blank, chrome://) are never ours: a persistent profile restores a
+        blank new-tab page and the runner used to "switch to the new tab" and start searching Google for the job (Nov 20)."""
+        out = []
+        for p in self.ctx.pages:
+            try:
+                if not p.is_closed() and re.match(r"^https?://", p.url or "") and "google.com/_/chrome/newtab" not in p.url:
+                    out.append(p)
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
     def adopt_newest_page(self) -> None:
-        pages = [p for p in self.ctx.pages if not p.is_closed()]
+        pages = self._real_pages()
         if pages and pages[-1] != self.page:
             self.page = pages[-1]
             self.log("switched to the new tab")
 
     COOKIE_NO = re.compile(r"^(dismiss|reject( all)?( non-?essential)?( cookies)?|decline( all)?( cookies)?|deny( all)?|only (necessary|essential)( cookies)?|(necessary|essential) (cookies )?only|continue without accepting|refuse( all)?|no,? thanks)$", re.I)
 
+    COOKIE_YES = re.compile(r"^(accept( all)?( cookies)?|accept and (close|continue)|allow( all)?( cookies)?|agree( and (close|continue))?|i agree|i accept|got it|ok|okay|yes,? i agree)\W*$", re.I)
+
     def dismiss_cookies(self) -> None:
-        """Privacy-friendly choice on a cookie banner (reject / necessary only). A banner with only 'Accept' is left alone."""
-        try:
-            btn = self.page.get_by_role("button", name=self.COOKIE_NO).first
-            if btn.is_visible(timeout=300):
-                btn.click(timeout=2000)
-                self.log("cookie banner: rejected non-essential")
-                self.page.wait_for_timeout(400)
-        except Exception:  # noqa: BLE001
-            pass
+        """Cookie / consent banners cover the page and freeze applications: ACCEPT them (owner, Nov 20: "just give the permission").
+        Only when there is no accept button is a reject / necessary-only button used, so the page is never left blocked."""
+        for rx, what in ((self.COOKIE_YES, "accepted"), (self.COOKIE_NO, "closed (no accept button)")):
+            try:
+                btn = self.page.get_by_role("button", name=rx).first
+                if btn.is_visible(timeout=300):
+                    btn.click(timeout=2000)
+                    self.log(f"cookie banner: {what}")
+                    self.page.wait_for_timeout(400)
+                    return
+            except Exception:  # noqa: BLE001
+                continue
 
     def settle(self, ms: int = 450) -> None:
         self.adopt_newest_page()
@@ -114,8 +144,314 @@ class Run:
     def ai(self, system: str, user: str, schema: dict):
         return cloud.ai(system, user, schema)
 
-    # ------------------------------------------------------------------ main loop
+    @staticmethod
+    def _words(x: str) -> set[str]:
+        return {w[:5] for w in re.findall(r"[a-z0-9]+", str(x).lower()) if len(w) > 1 or w.isdigit()}
+
+    def _read_field(self, f: dict) -> dict | None:
+        """The same field, read again. FAST PATH: just this one control (its id is stamped on the element: no 0.3-1 s full snapshot per dropdown; ~15 s saved on a
+        Workday page of 20 fields). Falls back to a fresh snapshot (ids change per snapshot: matched by label + block + name) when the element is gone."""
+        snap0 = getattr(self, "_cur_snap", None)
+        if snap0 is not None and f.get("id") and f.get("kind") in ("combo", "select", "text", "email", "tel", "number"):
+            try:
+                loc = locate(snap0, f["id"])
+                if loc.count() == 1:
+                    g = dict(f)
+                    if f["kind"] == "select":
+                        val = loc.evaluate("e => { const o = e.options[e.selectedIndex]; return o && e.selectedIndex > 0 ? (o.textContent || '').trim() : ''; }") or ""
+                    elif f["kind"] == "combo":
+                        chips = act.selected_items(loc)
+                        val = "; ".join(chips) if chips else act._own_text(loc)
+                    else:
+                        val = loc.input_value(timeout=1500) or ""
+                    val = re.sub(r"\s+", " ", str(val)).strip()
+                    if re.match(r"^(select|choose|please|search)", val, re.I):
+                        val = ""
+                    g["value"] = val
+                    return g
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            sn = snapshot(self.page)
+        except Exception:  # noqa: BLE001
+            return None
+        for g in sn["fields"]:
+            if g["label"] == f["label"] and (g.get("block") or "") == (f.get("block") or "") and (g.get("name") or "") == (f.get("name") or ""):
+                return g
+        return None
+
+    def _field_shows(self, f: dict, want: str) -> bool:
+        """Does this field now display the wanted value? (apply_answer's own check misses some portals' controls)"""
+        g = self._read_field(f)
+        if not g:
+            return False
+        w = re.sub(r"\s+", " ", str(want)).strip().lower()
+        if g.get("kind") == "checkbox":
+            return bool(g.get("checked")) == (w in ("true", "yes", "1", "checked"))
+        val = re.sub(r"\s+", " ", str(g.get("value") or "")).strip().lower()
+        return bool(val) and not re.match(r"^(select|choose|please|--)", val) and (w in val or (len(val) > 1 and val in w))
+
+    def _wrong_value(self, f: dict, want: str) -> str:
+        """The value the field shows when it is CLEARLY a different answer (State 'Goa' when Karnataka was chosen), else ''. A click that landed on the
+        wrong row of a long list used to count as success and the wrong value was submitted."""
+        g = self._read_field(f)
+        if not g or g.get("kind") not in ("combo", "select"):
+            return ""
+        val = str(g.get("value") or "").strip()
+        if not val or re.match(r"^(select|choose|please|--)", val, re.I):
+            return ""
+        a, b = self._words(want), self._words(val)
+        return "" if (a & b or not a) else val
+
+    _KEEP_OPTIONAL = re.compile(r"gender|sex\b|race|ethnic|veteran|disab|citizen|nationality|relocat|notice|salary|ctc|experience|agree|consent|certify|terms|acknowledge|privacy", re.I)
+
+    @staticmethod
+    def _same_choice(have: str, want: str) -> bool:
+        a, b = Run._words(have), Run._words(want)
+        return bool(a and b and len(a & b) / max(len(b), 1) >= 0.6)
+
+    def set_field(self, snap: dict, f: dict, value: str) -> bool:
+        """Set one field: the wanted value once; if the control will not take it, look at what it really offers and take the ONE row that means
+        the value (choose.match_option), or the list's Other row for a required field. Never a neighbouring row, never "the first row" (Nov 24
+        audit). An optional field that still cannot be set is skipped for good; a required one is reported (the AI is told / the owner asked)."""
+        key = (f.get("block") or "") + "|" + f["label"][:60]
+        self._cur_snap = snap   # the snapshot this field was read from: _read_field re-reads just the one control through it
+        self._fb_ok = False
+        act.start_budget()   # this field gets ~40 s in total; the fallbacks below get their own short budget
+        skip = self.__dict__.setdefault("_skip_fields", set())
+        if key in skip:
+            return True   # given up on (optional): counts as handled so nothing loops on it
+        ok = False
+        try:
+            if f["kind"] == "combo" and act._is_search_list(locate(snap, f["id"])):
+                held = " ".join(act.selected_items(locate(snap, f["id"]))) or str(f.get("value") or "")
+                if held and not self._same_choice(held, value) and not re.search(r"hear about|how did you|source|referr", f["label"], re.I):   # a stored choice that is not the wanted one hides the search results: remove it first
+                    if act.clear_multiselect(self.page, locate(snap, f["id"])):
+                        self.log(f"'{f['label'][:30]}': removed the stored choice '{held[:40]}' before choosing again")
+                        self.page.wait_for_timeout(500)
+            ok = bool(act.apply_answer(self.page, snap, f, {"value": value, "source": "ai"}))
+            self._fb_ok = self._fb_ok or (ok and act.PICKED_FALLBACK)   # a stand-in row chosen ON PURPOSE is not a wrong click
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok and f["kind"] in ("combo", "select"):
+            act.start_budget(30)   # the fallbacks get their own clock
+            loc = locate(snap, f["id"])
+            pick = ""
+            if not act._is_search_list(loc):   # a fixed list: the page's own code first (no real mouse: nothing on screen can block it)
+                pick = act.js_pick(self.page, loc, value)
+                if pick:
+                    act.LAST_FALLBACK = "fixed list, picked through the page's own code"
+            act.CTX_REQUIRED = bool(f.get("required"))
+            pick = pick or act.choose_fallback(self.page, loc, value, hint=str((self.profile.get("personal") or {}).get("country") or ""))
+            if pick and self._wrong_value(f, pick):   # read back: the control must now show the row that was chosen
+                self.log(f"'{f['label'][:30]}': chose '{pick[:30]}' but the field shows '{self._wrong_value(f, pick)[:30]}': not accepted")
+                pick = ""
+            if pick:
+                self._fb_ok = True
+                self._fb_pick = pick
+                self.log(f"'{f['label'][:30]}': '{str(value)[:30]}' set as the list's own row '{pick[:40]}' ({act.LAST_FALLBACK})")
+                return True
+        if not ok and not f.get("required"):
+            skip.add(key)
+            self.log(f"'{f['label'][:30]}' is optional and would not take a value: skipped for good")
+            return True
+        return ok
+
+    @staticmethod
+    def _fit_phone(snap: dict, f: dict, v: str) -> str:
+        """A phone number box on a page that has its OWN country-code control takes the national digits only ("Invalid phone number" loop on NTT DATA, Nov 23:
+        the AI kept toggling "+91 98..." / "+9198..."). Without such a control a leading +91 stays."""
+        if f["kind"] not in ("tel", "text") or not re.search(r"phone|mobile|contact number|cell", f"{f['label']} {f.get('name', '')}", re.I):
+            return v
+        digits = re.sub(r"\D", "", str(v))
+        if len(digits) < 10:
+            return v
+        has_code_ctl = any(g is not f and g["kind"] in ("select", "combo") and re.search(r"country|region code|phone code|dial|calling", g["label"], re.I) for g in snap["fields"])
+        return digits[-10:] if has_code_ctl else v
+
+    def _trim_optional(self, acts: list[dict], snap: dict) -> list[dict]:
+        """Speed + robustness: OPTIONAL dropdowns / long text (Skills, Languages, Websites...) are the slowest fields and the usual reason a page
+        will not move. They are skipped by default (the short equality / diversity / consent answers stay); in required-only mode (a stuck page)
+        every optional field is skipped."""
+        fields = {f["id"]: f for f in snap["fields"]}
+        only = getattr(self, "required_only", False)
+        keep, skipped = [], []
+        for a in acts:
+            f = fields.get(a.get("id"))
+            if a.get("do") in ("set", "tick") and f and not f.get("required") and not self._KEEP_OPTIONAL.search(f["label"]):
+                if only or f["kind"] in ("combo", "textarea"):
+                    skipped.append(f["label"][:24])
+                    continue
+            keep.append(a)
+        if skipped:
+            self.log("skipped optional fields: " + ", ".join(skipped[:6]))
+        return keep
+
+    def _facts_blob(self) -> str:
+        """What the candidate HAS done / is (personal, education, experience, links, resume text). Not job_preferences: cities he would work in
+        are not places he has worked."""
+        return (json.dumps({k: self.profile.get(k) for k in ("personal", "education", "experience", "links")}, ensure_ascii=False)
+                + " " + str(self.profile.get("resume_text") or "")).lower()
+
+    def _precheck_before_move(self) -> None:
+        """Right before Next / Save / Submit: look at the page AS IT IS NOW (a field that was set earlier in the same plan redraws the form: Workday
+        shows the address block only after Country) and overwrite stored values that differ from the candidate's details (a saved portal profile
+        carried "Goa" / "Bangalore- 560037" / an invented job location into every later application)."""
+        try:
+            fresh = snapshot(self.page)
+            fixes = self._profile_corrections(fresh, [])
+            if not fixes:
+                return
+            self.log("before moving on, correcting: " + "; ".join(f["why"] for f in fixes)[:200])
+            by_id = {f["id"]: f for f in fresh["fields"]}
+            for fx in fixes[:8]:
+                f = by_id[fx["id"]]
+                if f["kind"] in ("text", "email"):
+                    act.set_text(self.page, locate(fresh, f["id"]), fx["value"])
+                elif fx["value"]:
+                    self.set_field(fresh, f, fx["value"])
+        except Exception as exc:  # noqa: BLE001 - a failed check never blocks the application
+            self.log(f"pre-move check skipped ({str(exc)[:60]})")
+
+    def _prune_unsupported_skills(self) -> None:
+        """Workday keeps the application as a draft: a wrong skill chip saved by an earlier attempt ("Company Websites") stays on the form.
+        Every selected skill chip that the resume / work history does not support is removed."""
+        try:
+            chips = self.page.locator("[data-automation-id=multiSelectContainer]").evaluate_all(
+                """cs => cs.map((c, ci) => { const b = c.closest('[data-automation-id^=formField]'); const l = b && b.querySelector('label,legend');
+                    return { ci, q: (l && l.innerText || '').trim(), items: [...c.querySelectorAll('[data-automation-id=selectedItem]')].map((x) => (x.innerText || '').trim()) }; })""")
+        except Exception:  # noqa: BLE001
+            return
+        for c in chips:
+            if not re.search(r"skill", c["q"], re.I):
+                continue
+            for item in c["items"]:
+                if item and not self._supported(item):
+                    try:
+                        box = self.page.locator("[data-automation-id=multiSelectContainer]").nth(c["ci"])
+                        chip = box.locator("[data-automation-id=selectedItem]", has_text=item).first
+                        btn = chip.locator("[data-automation-id*=DELETE], [data-automation-id*=delete], [aria-label*=Delete i], [aria-label*=Remove i], button, [role=button]").first
+                        act.click(self.page, btn)
+                        self.log(f"removed the skill '{item[:30]}': the resume does not support it")
+                        self.page.wait_for_timeout(400)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    _IDENT = [  # (label regex, profile key): identity facts that are never ambiguous
+        (r"^(city|town)\b(?!.*(birth|origin))", "city"), (r"^(state|province|region)\b(?!.*(birth|origin))", "state"),
+        (r"^(postal|zip|pin) ?(code)?\b|^pincode$", "pincode"), (r"^country\b(?!.*(code|birth|origin|phone))", "country"),
+        (r"^(first|given) name$", "first_name"), (r"^(last|family|sur) ?name$", "last_name"), (r"^e-?mail( address)?$", "email"),
+        (r"^address( line)?( 1)?$|^street( address)?$", "address"),
+    ]
+
+    def _profile_corrections(self, snap: dict, acts: list[dict]) -> list[dict]:
+        """Fields that already hold a value (a saved portal profile from an earlier run, an autofill) which differs from the candidate's own
+        details are overwritten. Text fields must match exactly (a city 'Bangalore- 560037' is wrong), lists by their main words."""
+        from . import plan
+
+        taken = {a.get("id") for a in acts if a.get("do") in ("set", "tick")}
+        per = self.profile.get("personal") or {}
+        out = []
+        facts = self._facts_blob()
+        for f in snap["fields"]:   # a factual text box that already holds something NOT in his facts (an earlier attempt wrote the job's city): clear it
+            cur_v = str(f.get("value") or "").strip()
+            applies, want_e = plan.entry_fact(f, self.profile)
+            if applies:   # a field of a repeated education / work block: entry k must hold profile entry k's own fact
+                if f["id"] not in taken and cur_v and want_e and not self._same_choice(cur_v, want_e):
+                    out.append({"do": "set", "id": f["id"], "value": want_e, "why": f"'{cur_v[:30]}' is not entry {int(f.get('entry') or 0) + 1}'s fact"})
+                    taken.add(f["id"])
+                continue
+            if (f["id"] not in taken and f["kind"] == "text" and cur_v and len(cur_v) <= 80 and plan._FACT_LABEL.search(f["label"])
+                    and cur_v.lower() not in plan._NEUTRAL and not plan._in_facts(cur_v, facts)):
+                repl = str(per.get("city") or "") if f.get("required") and re.search(r"location|city", f["label"], re.I) else ""
+                out.append({"do": "set", "id": f["id"], "value": repl, "why": f"'{cur_v[:30]}' is not in his facts"})
+                taken.add(f["id"])
+        edu = [e for e in (self.profile.get("education") or []) if e.get("institution")]
+        for f in snap["fields"]:   # stored DROPDOWN values that are wrong: a school that is not his, a consent answered with the opposite meaning
+            cur_v = str(f.get("value") or "").strip()
+            if f["kind"] == "combo" and not cur_v:   # a search list keeps its choice outside `value`
+                cur_v = " ".join(act.selected_items(locate(snap, f["id"]))).strip()
+            if f["id"] in taken or f["kind"] not in ("combo", "select", "radio") or not cur_v:
+                continue
+            lab = f["label"].lower()
+            k_e = int(f.get("entry") or 0)
+            if re.search(r"school|university|college|institution", lab) and len(edu) > k_e and not self._same_choice(cur_v, edu[k_e]["institution"]) and not plan._in_facts(cur_v, facts):
+                out.append({"do": "set", "id": f["id"], "value": edu[k_e]["institution"], "why": f"school '{cur_v[:30]}' is not his (entry {k_e + 1})"})
+                taken.add(f["id"])
+            elif re.search(r"agree|agreement|consent|confidential|terms|acknowledg|certif|declar|policy", lab) and act.has_negation(cur_v) and not act.has_negation(lab) \
+                    and not re.match(r"\s*(are|do|does|did|have|has|is|will|would|can|could|were|was)\b", lab):   # a yes/no QUESTION about an agreement ("Are you subject to a non-compete agreement?") is answered No, not "I agree"
+                out.append({"do": "set", "id": f["id"], "value": "I agree", "why": f"'{cur_v[:30]}' declines what he must accept"})
+                taken.add(f["id"])
+        for f in snap["fields"]:
+            if f["id"] in taken or f["kind"] not in ("text", "email", "combo", "select") or not str(f.get("value") or "").strip():
+                continue
+            lab = re.sub(r"[\s*:]+$", "", f["label"].strip()).lower()
+            lab = re.sub(r"\s*\*$", "", lab)
+            if plan.entry_fact(f, self.profile)[0] or re.search(r"experience|employment|work|education|school|reference|emergency", str(f.get("section") or ""), re.I):
+                continue   # the candidate's OWN address/city/state only belong to his personal details, not to a work, school or reference block
+            key = next((k for rx, k in self._IDENT if re.search(rx, lab)), None)
+            want = str(per.get(key) or "").strip() if key else ""
+            if not want:
+                continue
+            cur = str(f["value"]).strip()
+            import unicodedata
+
+            def norm(x: str) -> str:   # accents ignored (Workday lists "Karnātaka"), punctuation ignored
+                x = "".join(c for c in unicodedata.normalize("NFKD", str(x)) if not unicodedata.combining(c))
+                return re.sub(r"[^a-z0-9]+", " ", x.lower()).strip()
+
+            if f["kind"] in ("text", "email") or key in ("city", "state", "country"):
+                a_, b_ = norm(cur), norm(want)
+                alpha = lambda t: set(re.findall(r"[a-z]+", t))
+                # text: exact. Place lists: the same WORDS (digits / codes such as "- 560037" or "(+91)" do not make it another place)
+                same = a_ == b_ if (f["kind"] in ("text", "email") or key == "city") else alpha(a_) == alpha(b_)   # a city never carries a pin code
+            else:
+                same = bool(self._words(want) & self._words(cur))
+            if not same:
+                out.append({"do": "set", "id": f["id"], "value": want, "why": f"'{cur[:30]}' is not the candidate's {key}"})
+        return out
+
+    def _confirm_by_mail(self, res: tuple[str, str]) -> tuple[str, str]:
+        """After a real submit: look for the portal's "application received" e-mail (second proof, owner Nov 23). Never changes the status."""
+        if res[0] != "applied" or self.dry or not mail.configured() or os.environ.get("APPLYBOT_MAIL_WAIT") != "1":
+            return res   # the app looks for the "application received" mail in the BACKGROUND after the job (site_apply._confirm_mail_later): no 90 s wait here
+        try:
+            from urllib.parse import urlparse
+
+            subj = mail.wait_confirmation(urlparse(self.job.get("url", "")).hostname or "", self.t0, brands=[self.job.get("company", "")], minutes=1.5)
+        except Exception:  # noqa: BLE001
+            subj = ""
+        self.log("confirmation e-mail: " + (f"received ('{subj}')" if subj else "none seen yet"))
+        return res[0], res[1] + (f" | confirmation e-mail received: {subj}" if subj else " | no confirmation e-mail seen yet")
+
+    _TRANSIENT = re.compile(r"closed|destroyed|navigat|detached|crash|timeout|net::|frame was", re.I)
+
     def run(self, resume: bool = False) -> tuple[str, str]:
+        """One application. A portal that closes a tab, redirects mid-click or reloads under us is NOT a failure: re-attach to the open page
+        and continue from there (up to 4 times); only when the whole window is gone does the run end (needs_you: you closed it)."""
+        recoveries = 0
+        while True:
+            try:
+                return self._confirm_by_mail(self._run(resume))
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if not self._TRANSIENT.search(msg):
+                    raise
+                live = self._real_pages() or [p for p in self.ctx.pages if not p.is_closed()]
+                if not live:
+                    return "needs_you", "The Chrome window was closed before the application finished"
+                recoveries += 1
+                if recoveries > 4 or time.time() - self.t0 > MAX_SECONDS:
+                    return "needs_you", f"The page kept changing under the runner ({msg[:80]}): finish it by hand"
+                self.page = live[-1]
+                self.log(f"recovered from a page error ({msg[:70]}): continuing on {self.page.url[:60]}")
+                resume = True   # never re-open the start link: carry on from the page that is open
+                try:
+                    self.page.wait_for_timeout(1500)
+                except Exception:  # noqa: BLE001
+                    time.sleep(1.5)
+
+    def _run(self, resume: bool = False) -> tuple[str, str]:
         url = self.job["url"]
         err = ""
         for attempt in ((0, 1, 2) if not resume else ()):
@@ -138,7 +474,48 @@ class Run:
                 cloud.alive(self.job["id"])
             snap = snapshot(self.page)
             kind = classify(snap)
+            if re.search(r"(^|\.)accounts\.google\.|appleid\.apple\.com|(^|\.)facebook\.com$|(^|\.)login\.microsoftonline\.com$", snap["host"]) and not getattr(self, "_in_google", False):
+                # a social-login page outside the Google flow (a timed-out attempt left us there): never fill, never "create an account" on it
+                self.log(f"on {snap['host']} outside a sign-in flow: going back to the job")
+                try:
+                    self.page.goto(self.job["url"], wait_until="domcontentloaded", timeout=45000)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            if not snap["fields"] and re.search(r"\b(414|431)\b.{0,40}(too long|too large)|request-?uri too long|request header( or cookie)? too large|http (error )?414",
+                                                (snap.get("text") or "")[:1500] + " " + (self.page.title() or ""), re.I):
+                # Accenture's Azure B2C login (Nov 27) answered HTTP 414: a redirect loop fed by stale cookies in the runner's saved Chrome profile.
+                # Clear that host's cookies ONCE and start again from the job page; a second 414 goes to the owner.
+                if getattr(self, "_cleared_414", False):
+                    return "needs_you", f"{snap['host']} keeps answering 'request too long' (HTTP 414) even with fresh cookies: open it by hand"
+                self._cleared_414 = True
+                self.log(f"{snap['host']}: HTTP 414 (request too long): clearing its cookies and starting again")
+                try:
+                    dom = ".".join(snap["host"].split(".")[-2:])
+                    self.page.context.clear_cookies(domain=re.compile(re.escape(dom) + "$"))
+                    self.page.goto(self.job["url"], wait_until="domcontentloaded", timeout=45000)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            if getattr(self, "_signin_pending", None) and kind not in ("signin", "create_account", "otp", "verify_email") and not snap["errors"] and snap["host"] == self._signin_pending:
+                brain.ledger_clear(self._signin_pending, "signin")   # the login worked: it must not count against tomorrow's budget
+                self._signin_pending = None
             key = kind + "|" + state_key(snap)
+            if not getattr(self, "busy", False):
+                sig_now = kind + "|" + snap["host"] + "|" + ",".join(sorted({re.sub(r"[^a-z]", "", f["label"].lower())[:24] for f in snap["fields"]}))
+                seen_sigs = self.__dict__.setdefault("_sigs", {})
+                rec_sig = seen_sigs.setdefault(sig_now, [time.time(), 0])
+                rec_sig[1] += 1
+                # the same page structure again and again (rows added, values changing: state_key sees "progress"): ~14 looks or 4 min = no progress
+                if rec_sig[1] >= 14 or (rec_sig[1] >= 6 and time.time() - rec_sig[0] > 240):
+                    try:   # LAYER 4 first: the vision model looks once more before giving up
+                        rv = self.vision_rescue(snap, kind, f"the same {kind} page after {rec_sig[1]} looks")
+                    except Stuck as e:
+                        return "needs_you", f"Stuck: {e}"
+                    if rv == "acted":
+                        rec_sig[0], rec_sig[1] = time.time(), 0
+                        continue
+                    return "needs_you", f"No progress: still on the same kind of {kind} page after {rec_sig[1]} looks / {int(time.time() - rec_sig[0])} s"
             same = same + 1 if key == last else 0
             if same == 0:
                 self.clicks.clear()   # the page changed: pressing "Save and Continue" on the NEXT page is not "going in circles"
@@ -148,6 +525,14 @@ class Run:
                 res = (f"-> {kind}: {snap['title'][:40]}" if moved else "same page") + (" | errors: " + "; ".join(e[:80] for e in snap['errors'][:2]) if snap["errors"] else "")
                 self.mem["history"].append({"page": self._prev[0], "action": self._act, "result": res})
                 self._act = ""
+                rec = getattr(self, "_plan_rec", None)
+                if rec:   # the page the plan was made on moved on without errors: remember the plan; a cached plan that did not work is deleted
+                    self._plan_rec = None
+                    if moved and not snap["errors"]:
+                        plancache.learn(rec)
+                    elif rec.get("from_cache"):
+                        plancache.forget(rec["host"], rec["sig"])
+                        self.log("the cached plan did not work on this page: deleted, the AI takes over")
             self._prev = (f"{kind} | {snap['title'][:40]}", key)
             self.mem["facts"]["last_page"] = f"{kind} @ {snap['host']}"
             brain.save(self.job.get("uid") or self.job.get("url", "job"), self.mem)
@@ -167,13 +552,36 @@ class Run:
                      + (" | ERR: " + " ; ".join(e[:90] for e in snap["errors"][:3]) if snap["errors"] else "")
                      + (" | EMPTY-REQ: " + ", ".join(x["label"][:28] for x in snap["fields"] if x["required"] and not x["value"] and x["kind"] not in ("file", "checkbox"))[:200]
                         if any(x["required"] and not x["value"] and x["kind"] not in ("file", "checkbox") for x in snap["fields"]) else ""))
+            cloud.hard = bool(same >= 1 or snap["errors"] or getattr(self, "_refused", False))   # a page that did not move / a refused plan: the strong model; otherwise the fast one
+            if same >= 2 and not getattr(self, "required_only", False):
+                self.required_only = True   # last resort before giving up: only COMPULSORY fields (owner, Nov 20); optional ones can be what blocks the page
+                self.log("page is stuck: switching to required-fields-only")
             if same >= 2 or (snap["errors"] and same >= 1):   # the same state again: the AI looks at the history and decides
                 r = self.ai_step(snap, kind)
                 if r == "acted":
                     same = 0
                     continue
+                # the text AI gives up on a page it cannot read ("no label / no buttons"): the vision model looks first. Never for what only
+                # the owner can do (CAPTCHA, sign-in, a fact he must give): those stop at once.
+                if isinstance(r, tuple) and r[0] == "needs_you" and not re.search(r"captcha|verify you are human|sign ?in|password|log ?in|verification code|"
+                                                                                 r"only you|fact I don.t have|not in your profile|DRY RUN", r[1], re.I):
+                    try:
+                        rv = self.vision_rescue(snap, kind, "the text AI could not continue: " + r[1][:200])
+                    except Stuck as e:
+                        return "needs_you", f"Stuck: {e}"
+                    if rv == "acted":
+                        same = 0
+                        continue
                 if r:
                     return r
+            if same >= 3:   # LAYER 4: before giving up, the vision model looks at the page (vision.py)
+                try:
+                    rv = self.vision_rescue(snap, kind, f"nothing changed after {same} tries" + (f"; errors: {snap['errors'][0][:120]}" if snap["errors"] else ""))
+                except Stuck as e:
+                    return "needs_you", f"Stuck: {e}"
+                if rv == "acted":
+                    same = 0
+                    continue
             if same >= 4:
                 return "needs_you", f"Stuck on a {kind} page (nothing changed after 4 tries, the AI had no safe next step)"
             try:
@@ -211,7 +619,7 @@ class Run:
     def handle(self, kind: str, snap: dict, same: int) -> tuple[str, str] | None:
         if kind == "job_detail":
             self.seen_job = True
-        elif getattr(self, "seen_job", False) and kind in ("form", "unknown", "job_detail") and self._portal_home(snap["url"])                 and re.search(r"/job/|/apply", self.job.get("url", "")):
+        elif getattr(self, "seen_job", False) and kind in ("form", "unknown", "job_detail") and self._portal_home(snap["url"])                 and re.search(r"/job/|/apply", self.job.get("url", ""))                 and (snap["fields"] or snap["buttons"]) and not getattr(self, "busy", False) and not (kind == "form" and len([f for f in snap["fields"] if f["label"].strip() or f["kind"] == "file"]) >= 3)                 and not re.search(r"job_application|application_id|/application|apply", snap["url"], re.I):   # a real form (SuccessFactors keeps it on a one-segment URL) is never "closed"
             # Apply on a job page sent us to the portal's home: the posting no longer takes applications (Workday LSEG, Nov 18: the req was a year old).
             # Wandering through the site's search for it burned minutes and never found it.
             return "closed", "The posting no longer accepts applications: the portal sent Apply back to its home page"
@@ -251,6 +659,12 @@ class Run:
             return self.do_create(snap)
         if kind == "job_detail":
             return self.do_job_detail(snap)
+        if kind in ("form", "unknown") and os.environ.get("APPLYBOT_WD_AI") != "1":
+            from . import workday   # Workday application steps: a program fills what is known (no AI call); the AI only gets what is still open
+
+            r = workday.step(self, snap)
+            if r != "ai":
+                return r
         if kind in ("form", "unknown") and os.environ.get("APPLYBOT_RULES_ONLY") != "1":   # the AI drives these pages; the rules are the fallback
             r = self.ai_page(snap, kind)
             if r != "unavailable":
@@ -271,7 +685,12 @@ class Run:
             self.log(f"DRY RUN: not pressing '{b['text']}'")
             self.dry_blocked = True
             return
+        if re.match(r"^(submit( (my )?application)?|send( application)?|finish|complete application|confirm( and submit)?|apply( now)?)\s*$", b["text"].strip(), re.I) \
+                and getattr(self, "seen_job", False) and not self._same_job(snap):
+            raise Stuck(f"this page is not the job '{self.job.get('title', '')[:60]}' (it shows another posting): not submitting")
         self.log(f"click '{b['text']}'")
+        if re.match(r"^(submit( (my )?application)?|send( application)?|finish|complete application|confirm( and submit)?)\s*$", b["text"].strip(), re.I):
+            self._final_pressed = time.time()   # from here on the confirmation check decides, never vision (vision_rescue)
         act.click(self.page, locate(snap, b["id"]))
 
     # ------------------------------------------------------------------ job page -> application
@@ -283,11 +702,12 @@ class Run:
             cands = [b for b in snap["buttons"] if re.search(r"\bapply\b", b["text"], re.I) and not b["disabled"] and not AVOID.match(b["text"])]
         if not cands:
             return "needs_you", "No Apply button found on the job page; buttons: " + ", ".join(x["text"][:20] for x in snap["buttons"][:8])
-        order = ["apply manually", "apply now", "apply", "start", "i'm interested", "apply for this job", "apply online"]
+        from . import entry
         prev = getattr(self, "_prev_buttons", set())
-        # a dropdown that just opened shows NEW buttons (Wipro: "Apply now" -> menu item "Apply Now"): take those first
-        cands.sort(key=lambda b: (0 if (b["link"], b["text"].lower(), b.get("href", "")) not in prev else 1,
-                                  next((i for i, o in enumerate(order) if b["text"].lower().startswith(o)), 99)))
+        # The way in is chosen by its CLASS (resume autofill > last application > guest > manual > plain Apply), never by page order or by which
+        # button appeared last (Nov 24 audit: "Apply manually" won over "Autofill with resume"). Among equal classes a newly opened menu item first
+        # (Wipro: "Apply now" opens a menu with its own "Apply Now").
+        cands.sort(key=lambda b: (entry.rank(b["text"]), 0 if (b["link"], b["text"].lower(), b.get("href", "")) not in prev else 1))
         self._prev_buttons = {(x["link"], x["text"].lower(), x.get("href", "")) for x in snap["buttons"]}
         b = cands[0]
         if PORTAL.search(snap["host"]) and not self.EXTERNAL.search(b["text"]) and not getattr(self, "_left_portal", False):
@@ -341,8 +761,28 @@ class Run:
         host = snap["host"]
         if PORTAL.search(host):
             return self.wait_for_owner_login(snap)
+        if any(re.search(r"resend account verification|verify (your )?(e-?mail|account)|verification (link|e-?mail)", b["text"], re.I) for b in snap["buttons"]) or \
+                any(re.search(r"verif|not (yet )?(been )?(activated|confirmed)", e, re.I) for e in snap["errors"]):
+            # Workday: right after "Create Account" the sign-in refuses until the mailed link is opened. Read it from Gmail; never treat this as a wrong password.
+            self.created.add(host)
+            cloud.account(host, self.email)
+            self.log("the new account needs its e-mail verified: reading the link from Gmail")
+            return self.do_verify_email(snap)
         email, pw = self.email_pw(host)
         if not brain.budget_left(host, "signin") and host not in getattr(self, "pw_override", {}):
+            known_acct = (host in self.accounts and host not in self.created) or os.environ.get("APPLYBOT_RECOVER_FIRST") == "1"   # the owner said: reset it (still one reset mail per day)
+            if known_acct and not getattr(self, "_recovered", False) and brain.budget_left(host, "reset"):
+                # The account exists but its password was refused: the safe way forward is ONE password-reset mail (own budget), not giving up
+                # and not another login try (failed logins lock accounts). The reset sets the password we derive for this portal.
+                self._recovered = True
+                self.log(f"{host}: the saved password was refused: resetting it by e-mail (once)")
+                from .recover import recover
+
+                res = recover(self, host, self.t0 - 60)
+                if res:
+                    return res
+                self.tried_signin.discard(host)
+                return None
             return "needs_you", f"{host}: today's sign-in budget ({brain.LEDGER_CAPS['signin']}) is used up: not trying again (a failed login can lock the account). Sign in by hand or run again tomorrow."
         if os.environ.get("APPLYBOT_RECOVER_FIRST") == "1" and not getattr(self, "_recovered", False) and host not in getattr(self, "pw_override", {}):
             self._recovered = True   # owner said: the account exists, credentials unknown: reset first (failed sign-ins lock Taleo accounts)
@@ -364,13 +804,29 @@ class Run:
         # signed in once already on this page with the same inputs and still here: try the other password, then the create-account link
         if not hasattr(self, "pw_idx"):
             self.pw_idx = {}
+        # Email-first sign-in (Amazon, some SuccessFactors / Avature tenants): the first page asks only for the e-mail. That step is NOT a login try:
+        # counting it charged the day's budget twice per real login, and marking it "tried" made the password page look like a refused login, so the
+        # OTHER password was typed (Nov 27: Amazon, Fujitsu, Barclays all hit "today's sign-in budget is used up" on their first run of the day).
+        if not any(f["kind"] == "password" for f in snap["fields"]) and host not in self.tried_signin:
+            steps = getattr(self, "_email_steps", {})
+            self._email_steps = steps
+            if steps.get(host, 0) < 2 and any(f["kind"] in ("email", "text") for f in snap["fields"]):
+                steps[host] = steps.get(host, 0) + 1
+                for f in snap["fields"]:
+                    if f["kind"] in ("email", "text") and not f["value"]:
+                        act.set_text(self.page, locate(snap, f["id"]), email)
+                self.log("sign-in: e-mail step")
+                before = self.page.url
+                r = self._press(snap, re.compile(r"^(sign ?in|log ?in|login|continue|next|submit)$", re.I))
+                self._wait_signin_result(before, email_step=True)
+                return r
         if host in self.tried_signin and self.pw_idx.get(host, 0) == 0 and len(cloud.passwords_for(host)) > 1:
             self.pw_idx[host] = 1
             self.tried_signin.discard(host)
             email, pw = self.email_pw(host)
         if host in self.tried_signin:
             # Taleo & co. offer "Apply as Guest": no account needed (an existing account of ours with unknown credentials is no blocker)
-            if (getattr(self, "_guest_used", False) or host in self.created) and not getattr(self, "_recovered", False):
+            if (getattr(self, "_guest_used", False) or host in self.created or host in self.accounts) and not getattr(self, "_recovered", False):
                 self._recovered = True   # the email has an account whose credentials we do not have: user name + password reset by mail
                 from .recover import recover
 
@@ -390,16 +846,40 @@ class Run:
                 self.log("sign-in did not work: trying 'create account'")
                 act.click(self.page, locate(snap, make["id"]))
                 return None
+            from . import google_login
+
+            if google_login.has_google(snap) and not getattr(self, "_google_tried", False):
+                self._google_tried = True
+                return google_login.sign_in(self, snap)
             return "needs_you", f"Couldn't sign in to {host} (check the account / password)"
         self.tried_signin.add(host)
         brain.ledger_add(host, "signin")
+        self._signin_pending = host
         for f in snap["fields"]:
             if f["kind"] == "password":
                 act.set_text(self.page, locate(snap, f["id"]), pw)
             elif f["kind"] in ("email", "text") and not f["value"]:
                 act.set_text(self.page, locate(snap, f["id"]), email)
         self.log("signing in")
-        return self._press(snap, re.compile(r"^(sign ?in|log ?in|login|continue|next|submit)$", re.I))
+        before = self.page.url
+        r = self._press(snap, re.compile(r"^(sign ?in|log ?in|login|continue|next|submit)$", re.I))
+        self._wait_signin_result(before)
+        return r
+
+    def _wait_signin_result(self, before_url: str, email_step: bool = False) -> None:
+        """After pressing Sign in: WAIT until the page reacts (new address, the password box gone, or an error shown), up to ~15 s. Re-reading the page at once saw
+        the same sign-in page, called it a refused password, tried the OTHER password and then a reset (Amazon Jobs, Nov 23: three bad logins in 5 s)."""
+        for _ in range(30):
+            try:
+                self.page.wait_for_timeout(500)
+                if self.page.url != before_url:
+                    return
+                sn = snapshot(self.page)
+                has_pw = any(f["kind"] == "password" for f in sn["fields"])
+                if sn["errors"] or (has_pw if email_step else not has_pw):   # e-mail step: wait for the password box to APPEAR
+                    return
+            except Exception:  # noqa: BLE001
+                return
 
     DOC_LINK = re.compile(r"((read|review|view|open)( and)?( accept| agree)?.*(privacy|terms|policy|statement|agreement|conditions|notice))|((accept|agree to|i agree( to)?|i accept).*(privacy|terms|policy|statement|agreement|conditions))", re.I)
     DOC_OK = re.compile(r"^(accept|i accept|accept (all|and continue|terms)|agree|i agree|agree and continue|ok|okay|continue|confirm|done|close|yes)$", re.I)
@@ -420,7 +900,7 @@ class Run:
             self.page.wait_for_timeout(1500)
             opened = len(self.ctx.pages) > n0
             if opened:
-                self.page = [p for p in self.ctx.pages if not p.is_closed()][-1]
+                self.page = (self._real_pages() or [p for p in self.ctx.pages if not p.is_closed()])[-1]
             s2 = snapshot(self.page)
             ok = next((x for x in s2["buttons"] if self.DOC_OK.match(x["text"]) and not x["disabled"]), None)
             if ok:
@@ -564,7 +1044,28 @@ class Run:
     def do_otp(self, snap: dict) -> tuple[str, str] | None:
         host = snap["host"]
         code = None
-        got = mail.wait(host, self.t0 - 180, "code", 3, [self.job.get("company", "")])   # straight from Gmail: nothing for the owner to do
+        since = self.t0 - 180
+        # The page asks us to REQUEST the code first ("Get OTP", "Send code"): press it once per portal per run (counted in the daily code-mail
+        # budget: every press mails the owner), then only a code that arrives after that press is used (an older one is stale).
+        from .classify import REQUEST_CODE
+
+        req_btn = next((b for b in snap["buttons"] if not b["disabled"] and REQUEST_CODE.match(b["text"].strip())), None)
+        asked = self.__dict__.setdefault("_code_asked", {})
+        if req_btn and host not in asked:
+            if not brain.budget_left(host, "code_mail"):
+                return "needs_you", f"{host}: today's code-mail budget is used up: not asking for another code (each one mails you)"
+            # the code box may need the e-mail / phone first (a text box that is not the code box): the answer bank fills it
+            from . import workday as _wd
+
+            _wd._generic(self, snap, set())
+            self.press(snap, req_btn)
+            brain.ledger_add(host, "code_mail")
+            asked[host] = time.time()
+            self.settle(1500)
+            return None   # look at the page again: the code box appears now
+        if host in asked:
+            since = asked[host] - 5
+        got = mail.wait(host, since, "code", 3, [self.job.get("company", "")])   # straight from Gmail: nothing for the owner to do
         if got:
             self.log(f"read the {got[0]} from Gmail")
             code = got[1]
@@ -581,7 +1082,12 @@ class Run:
         named = [f for f in boxes if re.search(r"code|otp|passcode|pin", f"{f['label']} {f['name']}", re.I)]
         if named and len(named) < len(boxes):
             boxes = named + [f for f in boxes if f not in named]   # the box that is labelled as the code first (a blank hidden box may come before it)
-        if len(boxes) >= 4 and all(f["maxlength"] == 1 for f in boxes[:4]):
+        split = [f for f in boxes if re.search(r"digit|code", f"{f['label']} {f['name']} {f['placeholder']}", re.I)]
+        if len(split) >= 4 and len(code) <= len(split) and not all(f["maxlength"] == 1 for f in split[:4]):
+            # one digit per labelled box (Oracle HCM "Enter verification code digit 1..6"): typing the whole code into box 1 needs the page to jump
+            for f, ch in zip(split, code):
+                act.set_text(self.page, locate(snap, f["id"]), ch)
+        elif len(boxes) >= 4 and all(f["maxlength"] == 1 for f in boxes[:4]):
             act.click(self.page, locate(snap, boxes[0]["id"]))
             self.page.keyboard.type(code, delay=80)
         elif boxes:
@@ -595,7 +1101,10 @@ class Run:
     def do_verify_email(self, snap: dict) -> tuple[str, str] | None:
         host = snap["host"]
         val = None
-        got = mail.wait(host, self.t0 - 180, "link", 3, [self.job.get("company", "")])
+        got = mail.wait(host, self.t0 - 180, "link", 2, [self.job.get("company", "")])
+        if not got:   # the mail may not name the portal: any verification mail of the last 15 minutes, before the owner is bothered on Telegram
+            self.log("no portal-named mail yet: looking at any recent verification mail")
+            got = mail.wait(host, time.time() - 900, "link", 1.5, [], loose=True)
         if got:
             self.log(f"read the {got[0]} from Gmail")
             val = got[1]
@@ -755,6 +1264,10 @@ class Run:
         distinctive word of the label. "None of the above" is never ticked."""
         if re.search(r"none of the above|not applicable|^none$", label, re.I):
             return False
+        # agreements / certifications / acknowledgements are statements about the candidate's own application, not skills: always tickable
+        # (Workday "Yes, I have read and I certify" was refused as "the resume does not support ticking this" and blocked the whole page)
+        if re.search(r"\b(i|we)\b.{0,40}\b(agree|certify|acknowledge|consent|accept|understand|confirm|declare|authori[sz]e|have read)\b|\b(terms|privacy|conditions|declaration|consent|certif)", label, re.I):
+            return True
         text = ((self.profile.get("resume_text") or "") + " " + json.dumps(self.profile.get("experience") or []) + " " + str(self.profile.get("job_preferences", {}).get("relevant_experience", ""))).lower()
         if not text.strip():
             return False
@@ -778,13 +1291,198 @@ class Run:
             pass
 
     def _same_job(self, snap: dict) -> bool:
-        """False when the page is clearly ANOTHER job (Nov 18, Micron: the AI clicked 'view all jobs' and began applying to 'Staff Design
-        Engineer, DRAM' instead of 'Engineer, Data Science'): every distinctive word of the wanted title must appear on the page."""
-        words = [w for w in re.findall(r"[a-z0-9+#]{3,}", str(self.job.get("title") or "").lower()) if w not in ("the", "and", "for", "with")]
+        """False when the page is clearly ANOTHER job (Micron Nov 18: 'Staff Design Engineer, DRAM' instead of 'Engineer, Data Science'; NTT DATA Business
+        Solutions Nov 23: the portal showed 'Account Manager (w/m/d)' in Germany instead of the Hyderabad AI/ML role). Reads the WHOLE page (a dialog
+        hides the rest from the snapshot text). The requisition number, when the title has one, must appear; otherwise at least 70 % of the title's words."""
+        title = str(self.job.get("title") or "").lower()
+        # the job's own id from the link it was found with (amazon.jobs/.../10454438/...): the same id in the page's address = the same job, whatever the title says
+        job_ids = set(re.findall(r"(?<![0-9])\d{6,}(?![0-9])", str(self.job.get("url") or "")))
+        if job_ids and any(i in str(snap.get("url", "")) for i in job_ids):
+            return True
+        FILLER = ("the", "and", "for", "with", "only", "graduates", "graduate", "fresher", "freshers", "batch", "hiring", "entry", "level", "engineer(s)")
         text = (snap.get("title", "") + " " + snap.get("text", "")).lower()
+        try:
+            text += " " + (self.page.inner_text("body", timeout=3000) or "")[:30000].lower()
+        except Exception:  # noqa: BLE001
+            pass
+        if job_ids and any(i in text for i in job_ids):
+            return True
+        # a composite Telegram title ("SDE 1 2026 | Software Dev Engineer I, 2026 Graduates Only") is judged part by part: ONE part that fits is enough
+        parts = [p for p in re.split(r"\s[|/\u2013\u2014-]\s|\|", title) if p.strip()] or [title]
+        if len(parts) > 1 and any(self._title_fits(p, text, FILLER) for p in parts):
+            return True
+        words = [w for w in re.findall(r"[a-z0-9+#]{3,}", title) if w not in FILLER]
         if not words or len(text) < 200:
             return True
-        return all(w in text for w in words)
+        ids = [w for w in words if re.fullmatch(r"[a-z]{0,3}\d{4,}", w)]
+        if ids and not any(i in text for i in ids):
+            return False
+        rest = [w for w in words if w not in ids]
+        if not rest:
+            return True
+        return sum(1 for w in rest if w in text) / len(rest) >= (1.0 if len(rest) <= 2 else 0.7)
+
+    @staticmethod
+    def _title_fits(part: str, text: str, filler: tuple) -> bool:
+        """Does one part of a title fit the page: its requisition number appears, else at least 70 % of its distinctive words (all of them when only one or two)."""
+        words = [w for w in re.findall(r"[a-z0-9+#]{3,}", part) if w not in filler]
+        if not words:
+            return False
+        ids = [w for w in words if re.fullmatch(r"[a-z]{0,3}\d{4,}", w)]
+        if ids and any(i in text for i in ids):
+            return True
+        rest = [w for w in words if w not in ids]
+        return bool(rest) and sum(1 for w in rest if w in text) / len(rest) >= (1.0 if len(rest) <= 2 else 0.7)
+
+    _HONEST_DROP = ("the resume does not support ticking this", "would be invented")
+
+    def _ask_if_unanswerable(self, snap: dict, acts: list) -> None:
+        """A REQUIRED field whose only honest answer is not in the profile / resume (Cigna, Nov 24: 5 required skill boxes the resume does not list):
+        retrying cannot help, and ticking them would be lying. Ask the owner at once instead of looping until the 4-minute watchdog."""
+        fields = {f["id"]: f for f in snap.get("fields", [])}
+        names = [fields[a["id"]]["label"] for a in acts
+                 if a.get("do") == "_dropped" and a.get("id") in fields and fields[a["id"]].get("required")
+                 and not fields[a["id"]].get("checked") and not str(fields[a["id"]].get("value") or "").strip()
+                 and any(r in str(a.get("_drop", "")) for r in self._HONEST_DROP)]
+        if names:
+            self._unanswerable(snap, names)
+
+    def _unanswerable(self, snap: dict, names: list) -> None:
+        names = list(dict.fromkeys(str(n).strip()[:40] for n in names if str(n).strip()))
+        self.log(f"required but not true for the candidate (not in profile/resume): {names[:8]}: asking the owner")
+        raise Stuck(f"{snap.get('host', 'the portal')} requires {', '.join(names[:8])}, which your profile/resume does not show. "
+                    "If they are true for you, fill them in the open window and it continues; otherwise skip this job.")
+
+    def vision_rescue(self, snap: dict, kind: str, why: str):
+        """LAYER 4 (vision.py): the page is stuck for cache, code and the text AI. One vision action on a numbered box, through the same guards
+        (no Cancel/Back/Delete, dry run never submits, same-job check, facts only, untrue ticks go to the owner). Returns "acted", or None when
+        vision is off / its budget is used / nothing safe was proposed. Raises Stuck when the page needs the owner."""
+        from . import plan as _plan
+        from . import vision
+        from .answerbank import bank_answer
+        from .classify import FINAL
+
+        if not vision.available():
+            return None
+        if getattr(self, "_final_pressed", 0):
+            self.log("vision: not used after the final Submit (the confirmation check decides)")
+            return None
+        st = self.__dict__.setdefault("_vx", {"n": 0, "t0": None, "fails": 0})
+        if not vision.budget_left(st):
+            return None
+        focus = None
+        bad = [f for f in snap["fields"] if f["required"] and not f["value"] and f["kind"] != "file" and not f.get("checked")]
+        try:
+            focus = locate(snap, bad[0]["id"]) if bad else None
+        except Exception:  # noqa: BLE001
+            focus = None
+        t0 = time.time()
+        try:
+            img, marks = vision.look(self.page, focus)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"vision: could not take the picture ({str(exc)[:60]})")
+            return None
+        if not marks:
+            return None
+        ctx = vision.context(self.job, self._facts_blob(), why, self.mem.get("history", []), marks)
+        strong = st["fails"] > 0
+        r = vision.ask(img, ctx, strong=strong)
+        if (not r or str(r.get("action") or "none").lower() == "none") and not strong:
+            r = vision.ask(img, ctx, strong=True)   # the fast model had nothing: the strong one looks once
+        st["n"] += 1
+        if not r:
+            self.log("vision: no answer from the vision models")
+            st["fails"] += 1
+            return None
+        a = str(r.get("action") or "").lower()
+        q = str(r.get("question") or "").strip()[:120]
+        self.log(f"vision ({str(r.get('_model', '')).split('/')[-1][:22]}, {time.time() - t0:.1f}s): {a} box {r.get('box')} "
+                 f"{str(r.get('value') or '')[:30]!r} | asks: {q[:60]} | {str(r.get('why') or '')[:60]}")
+        if a == "ask":
+            raise Stuck(f"the page needs something only you can give: {q or str(r.get('why') or 'see the open window')[:120]}")
+        if a not in ("click", "type", "tick"):
+            st["fails"] += 1
+            return None
+        try:
+            n = int(r.get("box") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        m = next((x for x in marks if x["n"] == n), None)
+        if not m:
+            st["fails"] += 1
+            return None
+        loc = self.page.locator(f'[data-vx="{n}"]').first
+        fields = {f["id"]: f for f in snap["fields"]}
+        buttons = {b["id"]: b for b in snap["buttons"]}
+        before = state_key(snap)
+        exec_ = self.__dict__.setdefault("_vx_exec", [])
+        if a == "click":
+            text = (m["text"] or "").strip()
+            if _plan.BLOCKED.search(text) or vision.NAV.match(text):
+                self.log(f"vision: refused to click {text!r}")
+                st["fails"] += 1
+                return None
+            b = buttons.get(m["fp"])
+            if b:
+                self.press(snap, b)   # dry run / same job / going-in-circles checks
+                if b.get("text") and exec_:
+                    rec = plancache.make_record(snap, kind, list(exec_), b["text"], self.profile)
+                    if rec:
+                        rec["from_cache"] = False
+                        self._plan_rec = rec   # learned by the loop when the page moves on without errors
+            else:
+                if FINAL.match(text) and self.dry:
+                    self.log(f"DRY RUN: not pressing {text!r}")
+                    return None
+                if re.match(r"^(submit|send|finish|complete|confirm|apply)", text, re.I) and getattr(self, "seen_job", False) and not self._same_job(snap):
+                    raise Stuck(f"this page is not the job '{self.job.get('title', '')[:60]}': not submitting")
+                act.click(self.page, loc)
+            exec_.clear()
+            self._act = f"vision click {text[:30] or 'box ' + str(n)}"
+        elif a == "type":
+            v = str(r.get("value") or "").strip()
+            asked = q or m["text"]
+            banked = bank_answer({"label": asked, "type": "text", "kind": "text"}, self.profile) if asked else None
+            if banked and banked[0]:
+                v = banked[0]   # a standard question: the answer bank's value, not the model's
+            elif not v or not (_plan._in_facts(v, self._facts_blob()) or v.lower() in _plan._NEUTRAL or re.fullmatch(r"(yes|no|\d{1,3}(\.\d+)?)", v.lower())):
+                raise Stuck(f"the page asks '{asked[:80]}' and the answer is not in your profile")
+            f = fields.get(m["fp"])
+            ok = False
+            if f:
+                try:
+                    ok = act.apply_answer(self.page, snap, dict(f, label=f["label"] or asked, q_conf="vision"), {"value": v, "source": "vision"})
+                except Exception:  # noqa: BLE001
+                    ok = False
+            if not ok:
+                try:
+                    loc.fill(v, timeout=5000)
+                    ok = True
+                except Exception:  # noqa: BLE001
+                    ok = False
+            if not ok:
+                st["fails"] += 1
+                return None
+            if f:
+                exec_.append({"do": "set", "id": f["id"], "value": v})
+            self._act = f"vision typed into {asked[:30]!r}"
+        else:   # tick
+            asked = q or m["text"]
+            if not self._supported(asked):
+                raise Stuck(f"the page wants '{asked[:80]}' ticked, which your profile/resume does not show")
+            if not act.set_checkbox(self.page, loc, True):
+                st["fails"] += 1
+                return None
+            if m["fp"] in fields:
+                exec_.append({"do": "tick", "id": m["fp"], "value": "true"})
+            self._act = f"vision ticked {asked[:30]!r}"
+        self.settle(700)
+        try:
+            changed = state_key(snapshot(self.page)) != before
+        except Exception:  # noqa: BLE001
+            changed = True
+        st["fails"] = 0 if changed else st["fails"] + 1
+        return "acted"
 
     def ai_page(self, snap: dict, kind: str):
         """AI-driven page: one call -> a batch plan on element ids, executed in order (stops at the first click). Returns None to carry on
@@ -797,14 +1495,29 @@ class Run:
         # A page that only shows the portal header (no labelled field, no Next/Save/Apply button) is still being drawn: give it time before the AI
         # sees it (Workday LSEG, Nov 18: right after "Continue Application" the AI judged the empty shell and quit with "no Apply button").
         def _empty(sn: dict) -> bool:
-            return len([f for f in sn["fields"] if f["label"].strip()]) <= 1 and not any(
-                re.match(r"^(next|continue|save|submit|review|apply|send)", b["text"], re.I) for b in sn["buttons"] if not b["disabled"] and not b["link"])
-        for _ in range(4):
-            if not _empty(snap):
-                break
+            labelled = [f for f in sn["fields"] if f["label"].strip()]
+            move = any(re.match(r"^(next|continue|save|submit|review|apply|send)\b", b["text"], re.I) for b in sn["buttons"] if not b["disabled"] and not b["link"])
+            # header + a "Save and Continue" button but no field and almost no text = the form body has not drawn yet (Workday, Nov 20: the AI then
+            # planned 12 "set" actions on the header buttons). A real review page has no fields either but plenty of text.
+            return (len(labelled) <= 1 and not move) or (not labelled and len(sn.get("text", "")) < 700)
+        if _empty(snap):
             self.log("page looks empty (still loading): waiting before asking the AI")
-            self.page.wait_for_timeout(5000)
-            snap = snapshot(self.page)
+            has_move = any(re.match(r"^(next|continue|save|submit|review|apply|send)\b", b["text"], re.I) for b in snap["buttons"] if not b["disabled"] and not b["link"])
+            from . import vision as _vis
+            # once a second; a page that already shows its Continue / Apply button is nearly drawn: 8 s at most. With eyes available, 5 s: a
+            # page the reader cannot read (CSS labels, icon buttons) is not 'loading', and a real spinner makes the vision model answer none.
+            for _ in range(8 if has_move else (5 if _vis.available() else 20)):
+                self.page.wait_for_timeout(1000)
+                snap = snapshot(self.page)
+                if not _empty(snap):
+                    break
+            if _empty(snap) and classify(snap) in ("form", "unknown"):
+                # still "empty" for the page reader after the wait: labels drawn by CSS / icons, buttons without text. Eyes before the text AI
+                # (it only guesses here: a CSS-labelled name box and an icon-only arrow were planned as "upload resume" twice, 30 s each).
+                rv = self.vision_rescue(snap, kind, "the page reader sees no labelled field and no button here")
+                if rv == "acted":
+                    self.ai_pages -= 1
+                    return None
         # The page was re-read while we waited: it may now be a page the rules own (Workday drew "Create Account" 5-10 s after "Apply Manually",
         # CBA Nov 19: the AI got it, typed the email and quit with "need a password"). Sign-in / account / code / closed / done pages are never the AI's:
         # hand them back so the loop dispatches them to their handlers (which hold the portal password and the mail watcher).
@@ -813,12 +1526,44 @@ class Run:
             self.ai_pages -= 1
             self.log(f"page became '{now}' while waiting: handing it to the {now} handler")
             return self.handle(now, snap, 0)
+        # A page of this portal that already worked once is replayed from the cache: no dropdown reading, no AI call (owner idea, Nov 23)
+        pl, self._plan_sig, self._plan_from_cache = None, "", False
+        if os.environ.get("APPLYBOT_NO_CACHE") != "1":
+            try:
+                pl, self._plan_sig = plancache.build_plan(snap, kind, self.profile)
+            except Exception as exc:  # noqa: BLE001 - the cache is an optimisation only
+                self.log(f"plan cache skipped ({str(exc)[:60]})")
+                pl = None
+            if pl:
+                self._plan_from_cache = True
+                self.log("replaying the cached plan for this page: no AI call")
+        # LAYER 2 (owner, Nov 24: "first cache, then programmatic, then AI"): fields the answer bank knows (name, e-mail, phone, signature date,
+        # EEO answers...) are typed by code, once per page state. If that leaves nothing required empty, the page moves on with NO AI call;
+        # otherwise the AI plans only what is left. Before this, every non-Workday page went from the cache straight to the AI, which then
+        # improvised standard fields (Nov 24: a signature "Date" planned as the date of birth; "Name"/"Date" refused as unreadable).
+        if not pl:
+            bank_key = f"{snap.get('url', '')[:80]}|{len(snap['fields'])}|{'|'.join(sorted(f['label'][:20] for f in snap['fields']))[:300]}"
+            done_keys = self.__dict__.setdefault("_bank_pages", set())
+            if bank_key not in done_keys:
+                done_keys.add(bank_key)
+                from . import workday as _wd
+
+                n_bank = _wd._generic(self, snap, set())
+                if n_bank:
+                    self.log(f"answer bank filled {n_bank} field(s) by code")
+                    r = _wd._move_or_ai(self)
+                    if r != "ai":
+                        self.ai_pages -= 1   # no AI call was made for this page
+                        if r is None:
+                            self.log("every required field answered by code: moved on without the AI")
+                        return r
+                    snap = snapshot(self.page)
         # Custom dropdowns show no options until opened: without them the AI invents a wording ("B.E.", "Yes") that is not in the list
         # (CBA Workday Nov 19: "Undergraduate / Graduate / Postgraduate" looped for 6 minutes). Open each empty one once and read its list.
         cache = self.__dict__.setdefault("_opt_cache", {})
         n_read = 0
         for f in snap["fields"]:
-            if f["kind"] == "combo" and not f["value"] and not f["options"] and f["label"].strip() and n_read < 14:
+            if not pl and f["kind"] == "combo" and not f["value"] and not f["options"] and f["label"].strip() and n_read < 14:
                 loc = locate(snap, f["id"])
                 try:
                     if act._wd_multi(loc):   # search-style multiselect: its list is the search result, not a fixed set
@@ -828,24 +1573,44 @@ class Run:
                 ck = (f.get("block") or "") + "|" + (f.get("name") or f["label"][:200])
                 if ck not in cache:
                     n_read += 1
-                    cache[ck] = act.read_combo_options(self.page, loc)
-                f["options"] = list(cache[ck])
-        pl = plan.ask_ai(self.ai, self.job, self.profile, self.mem, snap)
+                    cache[ck] = (act.read_combo_options(self.page, loc), act.LAST_READ_COMPLETE)
+                f["options"], f["options_complete"] = list(cache[ck][0]), cache[ck][1]
+        _t_ai = time.time()
+        if not pl:
+            pl = plan.ask_ai(self.ai, self.job, self.profile, self.mem, snap)
+        if not self._plan_from_cache and time.time() - _t_ai > 25:   # a slow AI call (rate-limited keys, a fallback model) shows as a silent gap: say so
+            self.log(f"the AI took {int(time.time() - _t_ai)} s to answer this page (rate-limited or slow model)")
         if not pl:
             return "unavailable"
         self.mem["notes"] = str(pl.get("note") or "")[:300]
         fb: list[str] = []
-        acts = plan.check_plan(pl, snap, self._supported, fb)
+        facts = self._facts_blob()
+        acts = plan.check_plan(pl, snap, self._supported, fb, facts=facts, city=str((self.profile.get("personal") or {}).get("city") or ""), profile=self.profile)
+        self._ask_if_unanswerable(snap, acts)
+        self._prune_unsupported_skills()
+        acts = self._trim_optional(acts, snap)
+        bogus = [a for a in acts if a.get("do") in ("set", "tick") and a.get("id") not in {f["id"] for f in snap["fields"]}]
+        good = [a for a in acts if a.get("do") in ("set", "tick", "upload") and a.get("id") in {f["id"] for f in snap["fields"]}]
+        if len(bogus) >= 3 and not good:
+            self.log(f"the plan targets {len(bogus)} ids that are not fields (page chrome / not drawn yet): waiting and looking again")
+            self.page.wait_for_timeout(3000)
+            return None
+        fixes = self._profile_corrections(snap, acts)
+        if fixes:
+            self.log("correcting values that differ from the profile: " + "; ".join(f["why"] for f in fixes)[:200])
+            acts = fixes + acts
+        self._refused = bool(fb)
         if fb:   # the AI reads this next turn (history): it is told exactly what it left empty
             self.mem["history"].append({"page": f"{kind} | {snap['title'][:40]}", "action": "(my plan was refused before the click)", "result": "refused: " + fb[0]})
         fields = {f["id"]: f for f in snap["fields"]}
         buttons = {b["id"]: b for b in snap["buttons"]}
+        snap_plan = snap
         sets = ticks = 0
         dropped, clicked, failed_sets = [], "", []
-        self.log(f"AI plan ({len(acts)}): {pl.get('note', '')[:120]}")
+        self.log(f"{'cached plan' if self._plan_from_cache else 'AI plan'} ({len(acts)}): {pl.get('note', '')[:120]}")
         if any(a.get("do") == "_dropped" and "unknown field" in str(a.get("_drop", "")) for a in acts):   # say exactly what was refused and which fields exist
             self.log("refused: " + "; ".join(f"{a.get('id')}={str(a.get('value', ''))[:14]!r} known={a.get('id') in fields}" for a in acts if a.get("do") == "_dropped")[:300])
-            self.log("date-like fields: " + ", ".join(f"{f['id']}|{f['kind']}|{f['label'][:14]}|{f.get('name', '')[:22]}|{f.get('placeholder', '')}" for f in snap["fields"] if re.search(r"from|to|month|year|date|mm|yyyy", f"{f['label']} {f.get('name', '')} {f.get('placeholder', '')}", re.I))[:700])
+            self.log("date-like fields: " + ", ".join(f"{f['id']}|{f['kind']}|{f['label'][:14]}|{f.get('name', '')[:22]}|{f.get('placeholder', '')}" for f in snap["fields"] if re.search(r"from|to\b|month|year|date|mm|yyyy", f"{f['label']} {f.get('name', '')} {f.get('placeholder', '')}", re.I))[:700])
         for a in acts:
             do, i, v = a["do"], a.get("id", ""), str(a.get("value", ""))
             if do == "_dropped":
@@ -854,17 +1619,32 @@ class Run:
             try:
                 if do == "set":
                     f = fields[i]
-                    if f["kind"] in ("combo", "select") and f.get("options") and not match_option(v, f["options"]):
+                    # Refuse a value that is "not an option" only when the list was read COMPLETELY (a native select, or a short list). A long / recycled /
+                    # scrolling list renders only some rows: its first rows are not the whole list, and refusing everything outside them looped forever
+                    # (Allstate Workday, Nov 23: "State: Karnataka is not an option" while the State list holds it further down).
+                    real_opts = [o for o in (f.get("options") or []) if not re.match(r"^(select|choose|please|--)", o.strip(), re.I)]
+                    complete = bool(real_opts) and (f["kind"] == "select" or bool(f.get("options_complete")))   # partial lists are searched, never judged
+                    if f["kind"] in ("combo", "select") and f.get("options") and complete and not match_option(v, f["options"]):
                         failed_sets.append(f"{f['label'][:40]}: '{v[:30]}' is not one of the options {[o[:40] for o in f['options'][:8]]}")
                         dropped.append(f"set:{f['label'][:30]} value not in options")
                         continue
                     if f["kind"] in ("combo", "select") and f.get("options"):
                         v = match_option(v, f["options"]) or v
                     if f["kind"] in ("text", "email", "tel", "number", "date", "textarea", "code"):
+                        v = self._fit_phone(snap, f, v)
                         act.set_text(self.page, locate(snap, i), v)
                         sets += 1
-                    elif act.apply_answer(self.page, snap, f, {"value": v, "source": "ai"}):
-                        sets += 1
+                    elif self.set_field(snap, f, v):
+                        shown = self._wrong_value(f, getattr(self, "_fb_pick", "") if self._fb_ok else v) if f["kind"] in ("combo", "select") else ""
+                        self._fb_pick = ""
+                        if shown:   # the click landed on another row: never carry a wrong value forward
+                            dropped.append(f"set:{f['label'][:30]} shows '{shown[:20]}'")
+                            failed_sets.append(f"{f['label'][:40]}: shows '{shown[:30]}' but must be '{v[:30]}'")
+                            self.__dict__.setdefault("_hard_wrong", set()).add(f["label"][:40])
+                        else:
+                            sets += 1
+                    elif self._field_shows(f, v):
+                        sets += 1   # the control did take the value (Workday buttons never echo a click the way our check expects)
                     else:
                         dropped.append(f"set:{f['label'][:30]} not set")
                         failed_sets.append(f"{f['label'][:40]}: could not be set to '{v[:30]}'" + (f" (options {[o[:40] for o in f['options'][:8]]})" if f.get("options") else ""))
@@ -873,16 +1653,28 @@ class Run:
                     if act.apply_answer(self.page, snap, f, {"value": "true" if v.strip().lower() in ("true", "yes", "1", "checked") else "false", "source": "ai"}):
                         ticks += 1
                 elif do == "upload":
-                    if self._resume_listed(snap):
+                    up_key = snap["host"] + "|" + (fields.get(i) or {}).get("label", "")[:40]
+                    done_up = self.__dict__.setdefault("_uploaded", set())
+                    if self._resume_listed(snap) or up_key in done_up:   # already attached once in this run: a second upload only re-opens the "overwrite?" dialog
                         continue
-                    act.upload(self.page, locate(snap, i), self.resume)
-                    sets += 1
+                    if act.upload(self.page, locate(snap, i), self.resume):
+                        done_up.add(up_key)
+                        sets += 1
+                    else:   # never count an upload the page did not take: the AI is told, so it tries another upload box / button instead of chasing a vague error
+                        failed_sets.append(f"{f_label(fields, i)}: the resume was not accepted by the page (no file name shown); try the page's Select File / Upload button")
+                        self.log("resume upload: the page did not show the file after trying twice")
                 elif do == "click":
-                    if re.match(r"^(apply|i'?m interested|start (my )?(application|applying))", buttons[i]["text"].strip(), re.I) and not self._same_job(snap):
+                    if re.match(r"^(apply|i'?m interested|start (my )?(application|applying)|submit|send application|finish|complete application|next|save and continue|continue)", buttons[i]["text"].strip(), re.I) and not self._same_job(snap):
                         return "needs_you", f"This page is a different job from '{self.job.get('title', '')}' ({snap.get('title', '')[:60]}): not applying to it"
                     if self.dry and re.match(r"^(submit|send application|send|finish|complete application|confirm)", buttons[i]["text"].strip(), re.I):
                         return "needs_you", "DRY RUN: everything filled, stopped before the final Submit"
-                    if failed_sets and re.match(r"^(next|continue|save|submit|review|send)", buttons[i]["text"].strip(), re.I):
+                    gate = self.__dict__.setdefault("_gate", {})
+                    for fs in failed_sets:
+                        gate[fs.split(":")[0]] = gate.get(fs.split(":")[0], 0) + 1
+                    stubborn = bool(failed_sets) and all(gate.get(fs.split(":")[0], 0) >= 3 and fs.split(":")[0] not in self.__dict__.get("_hard_wrong", set()) for fs in failed_sets) and not snap["errors"]
+                    if stubborn:
+                        self.log("the same field was refused 3 times but the page shows no error: pressing the button and letting the portal validate")
+                    if failed_sets and not stubborn and re.match(r"^(next|continue|save|submit|review|send)", buttons[i]["text"].strip(), re.I):
                         # a field was not accepted: moving on only produces the same error page. Look again; the AI is told what failed.
                         self.mem["history"].append({"page": f"{kind} | {snap['title'][:40]}", "action": "(I did not press " + buttons[i]["text"].strip() + ": a field was not accepted)",
                                                     "result": "failed: " + " | ".join(failed_sets)[:400]})
@@ -890,6 +1682,12 @@ class Run:
                         self.page.wait_for_timeout(500)
                         return None
                     self._close_pickers(snap)
+                    if re.match(r"^(next|continue|save|submit|review|send|finish)", buttons[i]["text"].strip(), re.I):
+                        self._precheck_before_move()
+                        snap = snapshot(self.page)   # ids change per snapshot: find the same button again
+                        nb = next((b for b in snap["buttons"] if b["text"].strip() == buttons[i]["text"].strip() and not b["disabled"]), None)
+                        if nb:
+                            buttons[i] = nb
                     self.press(snap, buttons[i])
                     clicked = buttons[i]["text"].strip()
                     break
@@ -906,24 +1704,67 @@ class Run:
                     # A question about WHERE a button is (or about a page that has no real field yet) means the portal is still drawing the page
                     # (Workday LSEG, Nov 18: right after "Continue Application" the AI gave up with "where is the Apply button?"). Wait and look again.
                     real_fields = [f for f in snap["fields"] if f["label"].strip() and f["kind"] not in ("file",)]
-                    if getattr(self, "_ask_waits", 0) < 4 and (re.search(r"(where|which|button|link|page|load)", v, re.I) or len(real_fields) <= 2):
+                    if getattr(self, "_ask_waits", 0) < 4 and (re.search(r"\b(where|which|button|link|page|load)", v, re.I) or len(real_fields) <= 2):
                         self._ask_waits = getattr(self, "_ask_waits", 0) + 1
                         self.log(f"page may still be loading: waiting instead of asking ({self._ask_waits}/4)")
                         self.page.wait_for_timeout(6000)
                         return None
                     return "needs_you", "Needs a fact I don't have: " + v[:200]
                 elif do == "done":
-                    return "applied", "Submitted (the AI judged the application complete: " + str(a.get("why", ""))[:120] + ")"
+                    # "applied" only when the PAGE says so: an AI that merely believes it finished must not mark a job applied (mock Workday run, Nov 23:
+                    # "done" on the Review page reported applied while Submit had never been pressed)
+                    try:
+                        fresh = snapshot(self.page)
+                        confirmed = classify(fresh) == "submitted"
+                    except Exception:  # noqa: BLE001
+                        confirmed = False
+                    if confirmed:
+                        return "applied", "Submitted (the page confirms it: " + str(a.get("why", ""))[:100] + ")"
+                    self.log("AI said done, but the page shows no confirmation: continuing")
+                    self.mem["history"].append({"page": "page", "action": "(AI said done)", "result": "refused: the page does not show an application-submitted message; press the final Submit"})
+                    return None
                 elif do == "stop":
-                    return "needs_you", "Cannot continue safely: " + (v or str(a.get("why", "")))[:200]
+                    why = (v or str(a.get("why", "")))[:200]
+                    # "cannot sign in / no credentials" on a page that is still drawing (or whose sign-in the SYSTEM handles) is not a reason to end the
+                    # run: Workday's sign-in options appear a few seconds after the page (Nov 20: a half-drawn page ended a whole application)
+                    if re.search(r"sign.?in|log.?in|credential|password|account|not (yet )?(loaded|visible|available)|still loading", why, re.I) and getattr(self, "_stop_waits", 0) < 4:
+                        self._stop_waits = getattr(self, "_stop_waits", 0) + 1
+                        self.log(f"the AI wanted to stop ({why[:60]}): the page may still be drawing, waiting and looking again ({self._stop_waits}/4)")
+                        self.page.wait_for_timeout(4000)
+                        return None
+                    return "needs_you", "Cannot continue safely: " + why
             except Exception as exc:  # noqa: BLE001
                 dropped.append(f"{do}:{i} failed ({str(exc)[:50]})")
         if dropped:
             self.log("AI plan, skipped: " + "; ".join(dropped[:5]))
         self._act = f"AI plan: {sets} fields set, {ticks} ticked" + (f", clicked '{clicked.lower()}'" if clicked else "")
-        if clicked:
-            self._act = f"{self._act}"
+        self._plan_rec = None
+        if clicked and not failed_sets and os.environ.get("APPLYBOT_NO_CACHE") != "1":
+            try:
+                rec = plancache.make_record(snap_plan, kind, [a for a in acts if a.get("do") in ("set", "tick", "upload")], clicked, self.profile)
+                if rec:
+                    rec["from_cache"] = self._plan_from_cache
+                    self._plan_rec = rec
+            except Exception:  # noqa: BLE001
+                self._plan_rec = None
         return None
+
+    def _held_fact(self, reason: str) -> str:
+        """If the AI's "needs a fact" reason names something the profile already holds, return that fact ('' otherwise)."""
+        pr = self.profile
+        pe, edu, exp = pr.get("personal") or {}, pr.get("education") or [], pr.get("experience") or []
+        checks = [
+            (r"college|universit|school|institution|degree|education|qualification|graduat", "; ".join(f"{x.get('degree')} {x.get('field')}, {x.get('institution')}, {x.get('end_year')}" for x in edu[:3] if x.get("institution"))),
+            (r"employer|company|work history|job title|experience", "; ".join(f"{x.get('title')} at {x.get('employer')}" for x in exp[:3] if x.get("employer"))),
+            (r"e-?mail", str(pe.get("email") or "")),
+            (r"phone|mobile|contact number", str(pe.get("phone") or "")),
+            (r"\bcity\b|\bstate\b|address|location|pin ?code|postal", ", ".join(str(pe.get(k) or "") for k in ("address", "city", "state", "pincode") if pe.get(k))),
+            (r"first name|last name|full name|\bname\b", str(pe.get("full_name") or "")),
+        ]
+        for rx, fact in checks:
+            if fact and re.search(rx, reason, re.I):
+                return fact
+        return ""
 
     def ai_step(self, snap: dict, kind: str):
         """Ask the brain for the next action; None = it had nothing to add, "acted" = something was done, (status, detail) = stop."""
@@ -935,6 +1776,13 @@ class Run:
         act_ = brain.decide(self.ai, self.job, compact_profile(self.profile), self.mem, snap)
         if not act_:
             return None
+        if act_.get("action") == "ask_owner":
+            # "I don't have that fact" is checked against the profile: a fast model said it for a college that IS in the facts (mock runs, Nov 23). Refuse and point at the fact.
+            held = self._held_fact(str(act_.get("reason") or ""))
+            if held:
+                self.log(f"AI asked for a fact the profile holds ({held[:60]}): refusing, it must use it")
+                self.mem["history"].append({"page": f"{kind} | {snap['title'][:40]}", "action": "(AI asked the owner for a fact)", "result": f"refused: the candidate facts DO contain it: {held}. Fill the field with it."})
+                return None
         ok, why = brain.validate(act_, snap, self.mem)
         self.log(f"AI decides: {act_.get('action')} {act_.get('button') or ''} | {act_.get('reason', '')[:110]}" + ("" if ok else f" | REFUSED: {why}"))
         if not ok:
@@ -963,6 +1811,8 @@ class Run:
                         v = "true" if str(v).strip().lower() in ("true", "yes", "checked", "tick", "1") else "false"
                         if v == "true" and not self._supported(f["label"]):
                             missed.append(f["label"][:30] + " (not in the resume: left unticked)")
+                            if f.get("required") and not f.get("checked"):
+                                self._unanswerable(snap, [f["label"]])
                             continue
                     elif f.get("options"):   # a choice: the page's own option text
                         from .answers import match_option
@@ -984,8 +1834,15 @@ class Run:
             return "needs_you", "Needs a fact I don't have: " + act_.get("reason", "")[:200]
         if a == "give_up":
             return "needs_you", "Cannot continue safely: " + act_.get("reason", "")[:200]
-        if a == "done":
-            return "applied", "Submitted (the AI judged the application complete: " + act_.get("reason", "")[:120] + ")"
+        if a == "done":   # an AI opinion is not proof: only the page's own confirmation is (Nov 24 audit)
+            try:
+                confirmed = classify(snapshot(self.page)) == "submitted"
+            except Exception:  # noqa: BLE001
+                confirmed = False
+            if confirmed:
+                return "applied", "Submitted (the page confirms it)"
+            self.mem["history"].append({"page": "page", "action": "(AI said done)", "result": "refused: the page does not confirm a submitted application"})
+            return None
         return None
 
     def do_unknown(self, snap: dict, same: int) -> tuple[str, str] | None:

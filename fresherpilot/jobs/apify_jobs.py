@@ -37,11 +37,56 @@ def _cache_path() -> Path:
 ACTOR_TIMEOUT = timedelta(minutes=15)
 
 
-def _api_token() -> str:
+_PICK: dict[str, Any] = {"token": "", "at": 0.0}
+_PICK_LOCK = threading.Lock()
+
+
+def _api_tokens() -> list[str]:
     from fresherpilot.core import users
 
-    raw = users.key("APIFY_API_KEY")
-    return raw.strip().strip('"').strip("'")
+    return [t for t in re.split(r"[,;\s]+", users.key("APIFY_API_KEY").strip()) if t]
+
+
+def _credit_left(token: str) -> float | None:
+    """USD left this month on one Apify key (None = the key was rejected / unreachable)."""
+    try:
+        import requests
+
+        r = requests.get("https://api.apify.com/v2/users/me/limits", headers={"Authorization": f"Bearer {token}"}, timeout=10)
+        d = r.json().get("data") if r.status_code == 200 else None
+        if not d:
+            return None
+        return float(d["limits"]["maxMonthlyUsageUsd"] - d["current"]["monthlyUsageUsd"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _api_token() -> str:
+    """The Apify key to use now: the first one that works and still has credit (checked at most every 10 min);
+    if none has enough, the one with the most left. Several keys = automatic fallback."""
+    tokens = _api_tokens()
+    if len(tokens) <= 1:
+        return tokens[0] if tokens else ""
+    with _PICK_LOCK:
+        if _PICK["token"] in tokens and time.time() - _PICK["at"] < 600:
+            return _PICK["token"]
+        best, best_left = tokens[0], -1.0
+        for t in tokens:
+            left = _credit_left(t)
+            if left is None:
+                continue
+            if left >= cfg.MIN_RUN_USD + 0.01:
+                best = t
+                break
+            if left > best_left:
+                best, best_left = t, left
+        _PICK.update(token=best, at=time.time())
+        return best
+
+
+def _repick() -> None:
+    """A run failed on credit / auth: look at all keys again on the next call."""
+    _PICK["at"] = 0.0
 
 
 def _client() -> ApifyClient:
@@ -360,6 +405,8 @@ def _run_actor_now(name: str, actor_id: str, run_input: dict[str, Any], max_char
             pass
         return name, items, None, cost
     except Exception as exc:  # noqa: BLE001 — surface actor errors to the UI
+        if re.search(r"credit|limit|usage|401|402|403|unauthor|token|payment", str(exc), re.I):
+            _repick()  # this key may be used up: the next run takes the next working key
         return name, [], str(exc), None
 
 

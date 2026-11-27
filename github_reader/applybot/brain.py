@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 import time
 from pathlib import Path
 from typing import Any
@@ -106,6 +107,20 @@ def ledger_add(host: str, kind: str) -> None:
         pass
 
 
+def ledger_clear(host: str, kind: str) -> None:
+    """A sign-in that WORKED proves the credentials: the daily budget exists to stop repeated FAILED logins (account lock-outs), so earlier tries of this
+    portal no longer count (Nov 20: two earlier tries blocked a working login the next run)."""
+    p = _ledger_path()
+    if not p or not p.exists():
+        return
+    try:
+        rows = json.loads(p.read_text(encoding="utf-8"))
+        if rows.pop(f"{host}|{kind}", None) is not None:
+            p.write_text(json.dumps(rows), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
 def budget_left(host: str, kind: str) -> bool:
     """True while the portal may still be asked for this (sign-in / reset mail / code mail) today."""
     return ledger_count(host, kind) < LEDGER_CAPS.get(kind, 3)
@@ -157,7 +172,7 @@ def validate(act: dict[str, Any], snap: dict, mem: dict[str, Any]) -> tuple[bool
 
 
 def _norm(t: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (t or "").lower())).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", unicodedata.normalize('NFKD', (t or '')).encode('ascii', 'ignore').decode().lower())).strip()
 
 
 def match_field(fields: list[dict], label: str, taken: set[str] | None = None) -> dict | None:

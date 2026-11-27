@@ -68,14 +68,56 @@ async function api(path, options = {}) {
   return data;
 }
 
-async function resumeBase64() {
-  const res = await authFetch("/api/resume");
+async function resumeBase64(uid, path = "/api/resume") {
+  // With the job's uid the app returns that job's tailored resume when the switch is on (else the master resume).
+  const res = await authFetch(path + (uid ? `?uid=${encodeURIComponent(uid)}` : ""));
   if (!res.ok) throw new Error("Could not load resume from the FresherPilot app");
   const name = (res.headers.get("content-disposition") || "").match(/filename="?([^"]+)"?/)?.[1] || "resume.pdf";
   const bytes = new Uint8Array(await res.arrayBuffer());
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return { name, type: "application/pdf", base64: btoa(binary) };
+  return { name, type: "application/pdf", base64: btoa(binary), tailored: res.headers.get("x-fp-tailored") === "1" };
+}
+
+// LinkedIn Easy Apply's resume step lists the resumes stored on the account and has NO file field: "Upload resume" creates a hidden
+// <input type=file> and calls its click() (= the OS file picker, which automation cannot use). In the PAGE's own world we catch that
+// one click and hand the input this job's tailored PDF instead (Nov 26: LinkedIn jobs went out with an old stored resume).
+async function linkedinUploadResume(tabId, uid, kind = "resume") {
+  const cover = kind === "cover";
+  const file = await resumeBase64(uid, cover ? "/api/cover_letter" : "/api/resume").catch(() => null);
+  if (!file) return cover ? "no cover letter from the app" : "no resume from the app";
+  if (!file.tailored) return "no tailored resume (kept LinkedIn's)";
+  const count = cover
+    ? () => inTab(tabId, (n) => ((document.querySelector("dialog[open], [role=dialog]")?.innerText || "").includes(n.replace(/\.pdf$/i, "")) ? 1 : 0), [file.name]).catch(() => 0)
+    : () => inTab(tabId, () => document.querySelectorAll('dialog[open] input[type=radio], [role=dialog] input[type=radio]').length).catch(() => 0);
+  const before = await count();
+  const [{ result } = {}] = await chrome.scripting.executeScript({
+    target: { tabId }, world: "MAIN", args: [file.base64, file.name, cover ? "^upload cover letter$" : "^upload resume$"],
+    func: (b64, name, btnRe) => {
+      const btn = [...document.querySelectorAll("dialog[open] button, [role=dialog] button")].find((b) => new RegExp(btnRe, "i").test(b.innerText.trim()));
+      if (!btn) return "no upload button";
+      const orig = HTMLInputElement.prototype.click;
+      let used = false;
+      HTMLInputElement.prototype.click = function () {
+        if (this.type !== "file" || used) return orig.call(this);
+        used = true;
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const dt = new DataTransfer();
+        dt.items.add(new File([bytes], name, { type: "application/pdf" }));
+        this.files = dt.files;
+        this.dispatchEvent(new Event("input", { bubbles: true }));
+        this.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      try { btn.click(); } finally { setTimeout(() => { HTMLInputElement.prototype.click = orig; }, 1500); }
+      return used ? "handed over" : "picker not opened";
+    },
+  }).catch((e) => [{ result: "error: " + (e.message || e) }]);
+  if (result !== "handed over") return result;
+  for (let i = 0; i < 12; i++) {   // LinkedIn uploads it and adds it to the list, selected
+    await sleep(700);
+    if ((await count()) > before) return cover ? "cover letter uploaded" : "tailored resume uploaded";
+  }
+  return "upload not confirmed";
 }
 
 // ---------------------------------------------------------------- manual fill (popup / shortcut)
@@ -206,7 +248,30 @@ const scrolledPages = new Set(); // tabId|url already scrolled through once
 async function ready(tabId) {
   await waitForLoad(tabId);
   await inject(tabId);
-  const r = await inTab(tabId, () => window.__jfAgent.waitReady(3500, 400));  // LinkedIn & co. never go fully quiet
+  let r = await inTab(tabId, () => window.__jfAgent.waitReady(3500, 400));  // LinkedIn & co. never go fully quiet
+  // Indeed's apply pages really do load for a while ("Preparing your review", often 10-60 s): wait for them instead of reading
+  // a half-built page. Any not-ready reason counts ("page kept changing" too), and on the review/form pages we also wait
+  // until a Submit / Continue / Next button exists (it can draw after the page already looks quiet).
+  {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    if (/(^|\.)indeed\.com\//.test(t?.url || "")) {
+      if (r && !r.ready) {
+        await status(tabId, "Indeed is still preparing the page: waiting for it…");
+        r = await inTab(tabId, () => window.__jfAgent.waitReady(20000, 700)).catch(() => r);
+      }
+      if (/smartapply\.indeed\.com/.test(t.url)) {
+        const has = () => [...document.querySelectorAll("button,[role=button],a,input[type=submit]")].some((e) => /^(submit( your)?( application)?|review( your application)?|continue|next|apply|send|done)\b/i.test((e.innerText || e.value || "").trim()) && e.getBoundingClientRect().width > 2);
+        let drawn = false;
+        for (let i = 0; i < 14; i++) {
+          const ok = await inTab(tabId, has).catch(() => true);
+          if (ok) { drawn = true; break; }
+          if (i === 0) await status(tabId, "Indeed is still drawing the page: waiting for the button…");
+          await sleep(1500);
+        }
+        if (!drawn) await status(tabId, "Indeed never showed its Submit / Continue button in about 40 s: reading the page as it is (it may be a bot check or an error page)");
+      }
+    }
+  }
   // First visit to a page: scroll through it once so lazy-loaded buttons exist.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   const key = `${tabId}|${(tab?.url || "").split("#")[0]}`;
@@ -345,15 +410,81 @@ async function retryTabs(fn) {
   }
 }
 
+// A normal Chrome window to open job tabs in. With every window closed (Chrome still running in the background),
+// chrome.tabs.create failed with "No current window": 43 jobs in 3 days failed at once, and the failures paused LinkedIn.
+async function openJobTab(url, active) {
+  const wins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  const win = wins.find((w) => w.focused) || wins.find((w) => w.state !== "minimized") || wins[0];
+  if (!win) {
+    const w = await chrome.windows.create({ url, focused: false, state: "normal" });
+    return w.tabs[0].id;
+  }
+  return (await retryTabs(() => chrome.tabs.create({ windowId: win.id, url, active }))).id;
+}
+
+// ---- EYES: when the text agent is stuck, a screenshot with numbered boxes goes to a vision model (server), which
+// answers with ONE action on a box. Budget per job: VISION_MAX actions.
+const VISION_MAX = 6;
+async function visionStep(tabId, job, why, history) {
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.tabs.update(tabId, { active: true });
+  const win = await chrome.windows.get(tab.windowId);
+  if (win.state === "minimized") await chrome.windows.update(tab.windowId, { state: "normal" });
+  await sleep(350);
+  const marks = await inTab(tabId, (n) => window.__jfAgent.markBoxes(n), [70]);
+  let image = "";
+  try {
+    await sleep(150);
+    const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
+    image = url.split(",")[1] || "";
+  } finally {
+    await inTab(tabId, () => window.__jfAgent.clearBoxes(false)).catch(() => null);
+  }
+  const page = await inTab(tabId, () => ({ url: location.href, title: document.title, text: (document.body.innerText || "").replace(/\s+/g, " ").slice(0, 2500) })).catch(() => ({}));
+  const d = await api("/api/autoapply/vision", { method: "POST", body: JSON.stringify({ job, why, history: history.slice(-8), marks, image, page }) });
+  if (d.action === "click" || d.action === "type" || d.action === "tick") {
+    const res = await inTab(tabId, (n, a, v) => window.__jfAgent.boxAct(n, a, v), [d.box, d.action === "type" ? "type" : "click", d.value || ""]).catch((e) => "error: " + e.message);
+    await inTab(tabId, () => window.__jfAgent.waitReady(5000, 500)).catch(() => null);
+    return { ...d, result: res };
+  }
+  return d;   // ask / none / done / skip: the caller decides
+}
+
 async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
   let tabId = resumeTabId;
-  if (!tabId) tabId = (await retryTabs(() => chrome.tabs.create({ url: job.source === "Form" ? job.url : fpTag(job.url, job.uid), active: mode === "single" || ["LinkedIn", "Indeed", "Internshala", "Wellfound", "Form"].includes(job.source) }))).id;
+  if (!tabId) tabId = await openJobTab(job.source === "Form" ? job.url : fpTag(job.url, job.uid), mode === "single" || ["LinkedIn", "Indeed", "Internshala", "Wellfound", "Form"].includes(job.source));
   const opened = [tabId];
+  let visions = 0;
+  // One vision action; acted = it did something (look at the page again); done / ask = the model's verdict.
+  const lookAndAct = async (why, history) => {
+    if (visions >= VISION_MAX) return { acted: false };
+    visions++;
+    await status(tabId, `Looking at the page (vision ${visions}/${VISION_MAX})…`);
+    const openOptions = () => inTab(tabId, () => [...document.querySelectorAll('[role=option], [role=menuitem], [role=listbox] li')]
+      .filter((o) => o.getClientRects().length && getComputedStyle(o).visibility !== "hidden").length).catch(() => 0);
+    let v, before = await openOptions();
+    // Follow-up looks without handing back to the text agent while the last click OPENED a list (Nov 26 Google Form: vision opened the
+    // "Passing Year" dropdown, the filler then ran again and closed it, 3 times): open -> pick is one move.
+    for (let chain = 0; chain < 3; chain++) {
+      v = await visionStep(tabId, job, chain ? `${why} | a list just opened after your click: pick the right option now` : why, history)
+        .catch((e) => ({ action: "none", why: "vision error: " + String(e.message || e), error: true }));
+      if (v.error) await report("step", job.uid, `Vision: ${v.why}`.slice(0, 190));   // never silent (Nov 26: a Naukri question was parked with no trace)
+      history.push(`vision ${v.action} ${v.box || ""} (${String(v.why || v.question || "").slice(0, 50)})${v.result ? " -> " + v.result : ""}`);
+      if (v.action !== "click" || !/clicked/.test(String(v.result || "")) || visions >= VISION_MAX + 2) break;
+      const after = await openOptions();
+      if (after <= before) break;
+      visions++;
+      before = after;
+    }
+    if (v.action === "done") return { acted: false, done: true, v };
+    if (v.action === "ask") return { acted: false, ask: v.question || v.why || why };
+    return { acted: ["click", "type", "tick"].includes(v.action) && /clicked|typed/.test(String(v.result || "")), v };
+  };
   applyingTab[tabId] = job.uid;
   let parked = false;
-  const park = (reason, kind) => {
+  const park = (reason, kind, extra) => {
     parked = true;
-    return { event: "parked", reason, kind, tabId };
+    return { event: "parked", reason, kind, tabId, ...(extra || {}) };
   };
   try {
     let filled = false;
@@ -363,6 +494,10 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
     let rescanned = false;
     let reloads = 0;
     let forced = 0;
+    let resumeTried = false;
+    let lastChatQ = null;
+    let naukriNoQ = 0;
+    let coverTried = false;
     const history = [];
     for (let step = 0; step < (settings.max_steps || 28); step++) {
       if (token && cancelled.has(token)) { parked = true; return { event: "skipped", detail: "timed out" }; }  // set aside meanwhile
@@ -400,23 +535,40 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
         continue;
       }
 
+      // LinkedIn's resume step: upload this job's tailored resume once (it becomes the selected one)
+      if (job.source === "LinkedIn" && !resumeTried && /select or upload a resume/i.test(snapshot.text || "")) {
+        resumeTried = true;
+        await status(tabId, "Uploading the tailored resume…");
+        const r = await linkedinUploadResume(tabId, job.uid);
+        history.push(`resume (${r})`);
+        await report("step", job.uid, `Resume: ${r}`);
+        if (/uploaded/.test(r)) snapshot = await takeSnapshot(tabId);
+      }
+      if (job.source === "LinkedIn" && !coverTried && /cover letter\s*\*/i.test(snapshot.text || "")) {   // required cover letter
+        coverTried = true;
+        await status(tabId, "Uploading a cover letter…");
+        const r = await linkedinUploadResume(tabId, job.uid, "cover");
+        history.push(`cover (${r})`);
+        await report("step", job.uid, `Cover letter: ${r}`);
+        if (/uploaded/.test(r)) snapshot = await takeSnapshot(tabId);
+      }
       const decision = await api("/api/autoapply/decide", {
         method: "POST",
-        body: JSON.stringify({ job, snapshot, filled, submitted, history }),
+        body: JSON.stringify({ job, snapshot, filled, submitted, history, caps: ["vision", "goto"] }),
       });
       history.push(`${decision.action} ${decision.key || ""} (${(decision.reason || "").slice(0, 60)})`);
 
-      if (decision.action === "done") {
+      if (decision.action === "done") {   // the app's verifier saw the board's own proof (evidence) before saying done
         await status(tabId, "Applied ✓");
-        return { event: "applied", detail: job.source };
+        return { event: "applied", detail: `${job.source}${decision.evidence ? " | proof: " + decision.evidence.signal : ""}` };
       }
       if (decision.action === "skip") {
         // The site says you've applied before: that counts as applied, not skipped.
         if (/^already applied to this job earlier/i.test(decision.reason || "")) {  // only the server's page-text rule (an AI guess is not proof)
           return { event: "applied", detail: "already applied earlier" };
         }
-        // "No apply button" is often content that appears only after scrolling: look once more.
-        if (!rescanned && /button|apply|not (visible|present|found|shown)|no .*(link|option)/i.test(decision.reason || "")) {
+        // "No apply button" is often content that appears only after scrolling: look once more (never for a typed outcome: refused / unconfirmed...)
+        if (!rescanned && !decision.code && /button|apply|not (visible|present|found|shown)|no .*(link|option)/i.test(decision.reason || "")) {
           rescanned = true;
           await status(tabId, "Looking further down the page…");
           await inTab(tabId, () => window.__jfAgent.scrollThrough()).catch(() => null);
@@ -432,19 +584,79 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
         filled = false;
         continue;
       }
+      if (decision.action === "vision") {   // the text agent is stuck: look at the page and act on what is SEEN
+        const v = await lookAndAct(decision.reason || "stuck", history);
+        if (v.acted && v.v?.is_submit) submitted = true;
+        if (v.acted || v.done) { filled = false; continue; }
+        if (v.ask) {
+          const reason = `Answer: ${String(v.ask).slice(0, 150)}`;
+          const n = await needsYou(tabId, job, reason, "answers", mode);
+          if (n.park) return park(reason, "answers");
+          if (n.result) return n.result;
+          continue;
+        }
+        return { event: "skipped", detail: `${decision.reason || "stuck"} (vision found no safe next step)` };
+      }
+      if (decision.action === "goto" && decision.url) {   // back to the job page to read the board's own proof (Internshala)
+        await status(tabId, "Checking the job page for the board's confirmation…");
+        await chrome.tabs.update(tabId, { url: decision.url });
+        await sleep(2500);
+        continue;
+      }
+      if (decision.action === "wait") {  // Naukri shows the next recruiter question a moment after Save
+        await status(tabId, "Waiting for the next question…");
+        await sleep(2000);
+        continue;
+      }
       if (decision.action === "fill") {
         if (filled) {
-          if (refills++ >= 1) return { event: "skipped", detail: "AI kept asking to fill an already-filled form" };
+          if (refills++ >= 1) {
+            const v = await lookAndAct("the form looks filled to the filler but the page does not move on", history);
+            if (v.acted && v.v?.is_submit) submitted = true;
+            if (v.acted || v.done) { filled = false; continue; }
+            return { event: "skipped", detail: "AI kept asking to fill an already-filled form" };
+          }
           filled = false;
+        }
+        if (job.source === "Naukri") {   // Naukri's chat draws the NEXT question 1-3 s after Save: never fill against the greeting or the
+          // question just answered (Nov 26: the filler read the greeting, guessed the 1st answer and gave up on the 2nd)
+          const readQ = () => inTab(tabId, () => {
+            const box = document.querySelector('[class*="chatbot" i]');
+            if (!box) return null;
+            const m = [...box.querySelectorAll('[class*="botMsg" i]')].filter((x) => x.getClientRects().length);
+            return m.length ? m[m.length - 1].innerText.trim() : "";
+          }).catch(() => null);
+          let q = await readQ();
+          for (let i = 0; q !== null && i < 16 && (!q || q === lastChatQ || (lastChatQ && q.startsWith(lastChatQ)) || /thank you for showing interest|kindly answer all/i.test(q)); i++) {
+            await sleep(500);
+            q = await readQ();
+          }
+          const stale = q !== null && (!q || q === lastChatQ || (lastChatQ && q.startsWith(lastChatQ)) || /thank you for showing interest|kindly answer all/i.test(q));
+          if (stale) {   // no new question: never answer again (a duplicate answer can land on the wrong question); look at the page instead
+            if (++naukriNoQ >= 3) {
+              const n = await needsYou(tabId, job, "Answer: Naukri shows no new question (check the chat)", "answers", mode);
+              // kind "chat" (Nov 27): "answers" counted as resolved at once (a chat has no empty required field), so the job was
+              // resumed every 30 s and sent the same answer ~20 times. Resume only when the chat shows a DIFFERENT question.
+              if (n.park) return park("Answer: Naukri shows no new question (check the chat)", "chat", { chatQ: q || lastChatQ || "" });
+              if (n.result) return n.result;
+            }
+            history.push("wait  (no new Naukri question yet)");
+            continue;
+          }
+          naukriNoQ = 0;
+          lastChatQ = q;
         }
         await status(tabId, "Filling the form…");
         await inTab(tabId, () => window.__jobFinderFill(false));
-        filled = true;
+        filled = true;   // "the filler ran on this step"; what is still EMPTY is read from the page below (and by the app from every snapshot)
         await inTab(tabId, () => window.__jfAgent.waitReady(4000, 400));
-        // never stop for a question: whatever the AI left blank is answered best-effort (and invalid boxes retried)
-        await inTab(tabId, () => (window.__jfForceFill ? window.__jfForceFill() : 0)).catch(() => 0);
-        await sleep(400);
+        await sleep(300);
         let missing = await inTab(tabId, () => window.__jfAgent.emptyRequired());
+        for (let tries = 0; missing?.length && tries < 3; tries++) {   // eyes first: custom widgets the filler can't operate
+          const v = await lookAndAct(`required fields still empty after the filler: ${missing.slice(0, 4).join("; ")}`, history);
+          if (!v.acted) break;
+          missing = await inTab(tabId, () => window.__jfAgent.emptyRequired());
+        }
         if (missing?.length) {
           const reason = `Answer: ${missing.slice(0, 3).join(", ")}`;
           const n = await needsYou(tabId, job, reason, "answers", mode);
@@ -464,12 +676,13 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
         if (cmd === "skip") return { event: "skipped", detail: "form not submitted (skipped by you)" };
         return { event: "applied", detail: "form filled; submitted by you" };
       }
-      // The same forward button pressed twice and the page didn't move on = an unanswered question: answer them all.
+      // The same forward button pressed twice and the page didn't move on = the page refused a value: read its error messages and answer
+      // those fields again WITH the error (never a blind guess). Nothing to repair -> the app ends the job as "no progress" / needs you.
       const prevClicks = history.filter((h) => h.startsWith("click"));
-      if (prevClicks.length >= 2 && prevClicks[prevClicks.length - 1] === prevClicks[prevClicks.length - 2] && forced < 8) {
+      if (prevClicks.length >= 2 && prevClicks[prevClicks.length - 1] === prevClicks[prevClicks.length - 2] && forced < 3) {
         forced++;
-        await status(tabId, "Answering the remaining questions…");
-        const n = await inTab(tabId, () => (window.__jfForceFill ? window.__jfForceFill() : 0)).catch(() => 0);
+        await status(tabId, "Fixing the answers the page refused…");
+        const n = await inTab(tabId, () => (window.__jfRepair ? window.__jfRepair() : 0)).catch(() => 0);
         if (n) await sleep(500);
       }
       await status(tabId, `Pressing “${(target?.text || target?.label || decision.key).slice(0, 40)}”…`);
@@ -483,12 +696,25 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
           await sleep(900);
           continue;
         }
+        const v = await lookAndAct(`the button '${(target?.text || target?.label || decision.key).slice(0, 40)}' the agent chose is gone from the page`, history);
+        if (v.acted && v.v?.is_submit) submitted = true;
+        if (v.acted || v.done) { filled = false; continue; }
         return { event: "skipped", detail: "the chosen button disappeared" };
       }
       if (decision.is_submit) submitted = true;
       await sleep(600);
-      // Followed a link that opened a new tab (e.g. "Apply on company site")? Continue there.
-      const newTab = (await chrome.tabs.query({})).find((t) => !before.has(t.id) && t.openerTabId === tabId);
+      // Followed a link that opened a new tab (e.g. "Apply on company site")? Continue there. Naukri opens the company tab only after its
+      // apply call answers (1-3 s) and without an opener (Nov 27: 6 jobs were judged on Naukri's showAcp page and skipped): a company-site
+      // click waits up to 8 s and also takes a new tab in the same window.
+      const curWin = (await chrome.tabs.get(tabId).catch(() => null))?.windowId;
+      const siteClick = /company site button/i.test(decision.reason || "");
+      let newTab = null;
+      for (let w = 0; w < (siteClick ? 16 : 1); w++) {
+        const all = (await chrome.tabs.query({})).filter((t) => !before.has(t.id));
+        newTab = all.find((t) => t.openerTabId === tabId) || (siteClick ? all.find((t) => t.windowId === curWin) : null);
+        if (newTab) break;
+        await sleep(500);
+      }
       if (newTab) {
         tabId = newTab.id;
         opened.push(tabId);
@@ -505,12 +731,25 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
   }
 }
 
-const PARK_MAX_MS = 45 * 60 * 1000;  // a set-aside job that waits longer than this is skipped
+// A set-aside job holds the whole run (and live apply cannot start new jobs) while it waits: 10 min, then the run moves on and the TAB STAYS
+// OPEN for you (Nov 26: 3 Indeed CAPTCHAs froze applying for 45 min).
+const PARK_MAX_MS = 10 * 60 * 1000;
+// The board's own "it went through" (Indeed post-apply URL / confirmation texts): seen on a set-aside tab = you finished it.
+const DONE_URL = /smartapply\.indeed\.com\/.*post-apply|indeed\.com\/.*applystatus|\/application-submitted|naukri\.com\/.*apply-confirmation/i;
+const DONE_TEXT = "your application has been (submitted|sent)|application (was )?(submitted|sent) successfully|you('ve| have) applied|" +
+                  "applied successfully|successfully applied|thank you for applying|thanks for applying|we('ve| have) received your application";
 
 // Has the user done what a set-aside job needed? (sign-in / CAPTCHA gone, answers filled, form submitted).
 // "manual" (e.g. an OTP or a question the AI can't answer) only resumes when you press Continue.
-async function parkedResolved(tabId, kind) {
+async function parkedResolved(tabId, kind, chatQ) {
   if (kind === "manual") return false;
+  if (kind === "chat") return inTab(tabId, (old) => {   // resolved = the chat moved on (you answered) or closed
+    const box = document.querySelector('[class*="chatbot" i]');
+    if (!box) return true;
+    const m = [...box.querySelectorAll('[class*="botMsg" i]')].filter((x) => x.getClientRects().length);
+    const q = m.length ? m[m.length - 1].innerText.trim() : "";
+    return !!q && q !== old && !q.startsWith(old);
+  }, [chatQ || ""]).catch(() => false);
   return inTab(tabId, (k) => {
     const a = window.__jfAgent;
     if (!a) return false;
@@ -551,12 +790,21 @@ async function serviceParked(parked, settings, mode) {
   for (const [uid, p] of [...parked]) {
     if (ctl.stop) return;
     const tab = await chrome.tabs.get(p.tabId).catch(() => null);
+    if (tab && !p.sawDone) {   // remember the board's own confirmation while the tab is open: you may finish and close it between two passes
+      // Same proof rule as verify.py: Indeed = its post-apply URL only, and page TEXT never counts while the tab is still on a form step
+      // (Nov 27: two Indeed review pages left unsubmitted were marked "applied by you" when the window was closed; Indeed sent no mail).
+      const u = tab.url || "";
+      const formStep = /smartapply\.indeed\.com\/.*\/form\/|indeed\.com\/.*indeedapply\/form|\/review-module|\/questions-module/i.test(u);
+      p.sawDone = DONE_URL.test(u) || (!formStep && !/indeed\.com/i.test(u) &&
+        !!(await inTab(p.tabId, (re) => new RegExp(re, "i").test((document.body?.innerText || "").slice(0, 6000)), [DONE_TEXT]).catch(() => false)));
+    }
     let outcome = null;
-    if (!tab) outcome = { event: "skipped", detail: "tab closed (if you applied there, press “I applied” next time)" };
-    else if (Date.now() - p.since > PARK_MAX_MS) outcome = { event: "skipped", detail: `waited ${PARK_MAX_MS / 60000} min for you (${p.reason})` };
+    if (!tab && p.sawDone) outcome = { event: "applied", detail: "applied by you (the board confirmed it before the tab closed)" };
+    else if (!tab) outcome = { event: "skipped", detail: "tab closed (if you applied there, press “I applied” next time)" };
+    else if (Date.now() - p.since > PARK_MAX_MS) outcome = { event: "skipped", detail: `waited ${PARK_MAX_MS / 60000} min for you (${p.reason}); the tab is left open: finish it there and press "I applied"` };
     else if (p.kind === "review" && (p.resume || (await parkedResolved(p.tabId, p.kind)))) {
       outcome = { event: "applied", detail: "form filled; submitted by you" };
-    } else if (p.resume || (await parkedResolved(p.tabId, p.kind))) {
+    } else if (p.resume || (await parkedResolved(p.tabId, p.kind, p.chatQ))) {
       parked.delete(uid);
       await report("resumed", uid, "continuing this application");
       let result;
@@ -571,7 +819,7 @@ async function serviceParked(parked, settings, mode) {
     if (outcome) {
       parked.delete(uid);
       delete applyingTab[p.tabId];
-      if (tab && outcome.event !== "applied") chrome.tabs.remove(p.tabId).catch(() => {});
+      if (tab && outcome.event !== "applied" && !/^waited /.test(outcome.detail || "")) chrome.tabs.remove(p.tabId).catch(() => {});   // timed out: left open for you
       await report(outcome.event, uid, outcome.detail);
     }
   }
@@ -579,7 +827,9 @@ async function serviceParked(parked, settings, mode) {
 
 async function finish(parked, job, result) {
   if (result.event === "parked") {
-    parked.set(job.uid, { job, tabId: result.tabId, kind: result.kind, reason: result.reason, since: Date.now() });
+    const prev = parked.get(job.uid);   // a job parked again keeps its first time: PARK_MAX_MS counts from the first wait
+    parked.set(job.uid, { job, tabId: result.tabId, kind: result.kind, reason: result.reason, chatQ: result.chatQ, since: prev?.since || job.__parkedSince || Date.now() });
+    job.__parkedSince = job.__parkedSince || Date.now();
     await report("parked", job.uid, result.reason, { reason: result.reason, url: "", title: job.title });
   } else if (!result.reported) {  // Skip / I applied from the page were recorded by the app already
     await report(result.event, job.uid, result.detail);
@@ -593,12 +843,14 @@ let pulling = false;
 async function pullPendingRun() {
   if (running || pulling) return;
   pulling = true;
+  let r = null, t0 = Date.now();
   try {
     // long poll: the app holds this request up to 25 s and answers the moment a run is started, so a run begins at once
     // (the alarm below only has to re-open the poll); an older app ignores ?wait and answers straight away
-    const r = await api("/api/autoapply/pending?wait=25").catch(() => null);
+    r = await api("/api/autoapply/pending?wait=25").catch(() => null);
     if (r && r.start && !running) await runQueue(r.start);
   } finally { pulling = false; }
+  if (!running) setTimeout(() => pullPendingRun().catch(() => {}), r && (r.start || Date.now() - t0 > 3000) ? 300 : 5000);   // keep one long poll open: the next job is taken the moment it is queued (5 s pause when the app does not answer)
 }
 function ensurePendingAlarm() { chrome.alarms.create(PENDING_ALARM, { periodInMinutes: 0.5 }); }
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === PENDING_ALARM) pullPendingRun().catch(() => {}); });
@@ -657,9 +909,17 @@ async function runQueue(start) {
         }
       }
       // Queue done: now only the set-aside jobs are left. Keep checking them until each is done or skipped.
+      let lastCheck = Date.now();
       while (parked.size && !ctl.stop) {
         await sleep(3000);
         await serviceParked(parked, settings, mode);
+        // The app ends a run nobody answers for 10 min; this worker used to keep waiting for set-aside jobs (up to 45 min)
+        // and, being "running", never took the next job (Nov 24: 25 min of silence). Leave when the app's run is over.
+        if (Date.now() - lastCheck > 15000) {
+          lastCheck = Date.now();
+          const st = await api("/api/autoapply").catch(() => null);
+          if (st && (!st.running || (st.run_id && RUN_ID && st.run_id !== RUN_ID))) ctl.stop = true;
+        }
       }
     } finally {
       if (poller) clearInterval(poller);
@@ -670,6 +930,7 @@ async function runQueue(start) {
       clearInterval(keepAlive);
       running = false;
       await report("finished", null);
+      setTimeout(() => pullPendingRun().catch(() => {}), 300);   // the next queued job: no waiting for the 30 s alarm
     }
   })();
   return { ok: true };
@@ -885,12 +1146,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       case "jf-tgpro":  // new posts of the Freshershunt Pro channel (tgwatch.js on Telegram Web) -> the app
         return api("/api/pro/ingest", { method: "POST", body: JSON.stringify({ messages: msg.messages }) }).catch((e) => ({ error: String(e.message || e) }));
-      case "jf-resume":
-        return resumeBase64();
+      case "jf-resume": {
+        const t = sender.tab;
+        const uid = t ? (applyingTab[t.id] || tabJob[t.id] || fpJobIn(t.url || "") || (t.openerTabId && (applyingTab[t.openerTabId] || tabJob[t.openerTabId]))) : null;
+        return resumeBase64(uid || null);
+      }
       case "jf-fill-tab":
         return fillTab(msg.tabId, msg.overwrite);
       case "jf-status":
         return api("/api/profile");
+      case "jf-live": // popup: is live Easy Apply on, what is it doing
+        return api("/api/autoapply");
+      case "jf-live-set": // popup: turn live Easy Apply on / off
+        return api("/api/autoapply/live", { method: "POST", body: JSON.stringify({ on: !!msg.on }) });
       case "jf-applied":
         return api("/api/application", { method: "POST", body: JSON.stringify({ uid: msg.uid, status: "applied" }) });
       case "jf-server":

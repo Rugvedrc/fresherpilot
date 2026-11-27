@@ -106,7 +106,7 @@
     document.querySelectorAll("[data-jf-hint]").forEach((n) => n.removeAttribute("data-jf-hint"));
     const sel = "a[href],button,[role=button],[role=link],input[type=submit],input[type=button],[role=menuitem],[role=tab],[role=radio],[role=option],summary,label.ssrc__label,div.sendMsg";
     // buttons built from div/span (Indeed's review page, many ATS): include them when their own text is a Submit/Next-style word
-    const STEP_WORD = /^(submit( application)?|review( your application)?|next|continue|apply( now)?|send( application)?|done|finish|save and continue|continue to next step)$/i;
+    const STEP_WORD = /^(submit( (your|my|the))?( application)?|review( (your|my))?( application)?|next|continue( to (next step|review|application))?|apply( now)?|send( application)?|done|finish|confirm|save and continue)$/i;   // Indeed's review page says "Submit your application" (7 runs ended 'no visible submit button')
     const extra = [...document.querySelectorAll("div[class*=btn i],span[class*=btn i],div[class*=button i],span[class*=button i],div[tabindex='0'],span[tabindex='0'],[onclick]")]
       .filter((e) => !e.matches(sel) && STEP_WORD.test(clean(e.innerText)) && !e.querySelector("button,a[href]"));
     const all = [...document.querySelectorAll(sel), ...extra].filter((e) => rendered(e) && !e.closest("#__jf_status"));
@@ -136,8 +136,8 @@
       });
     });
     const root = dialog || document.body;
-    const fields = [...root.querySelectorAll("input:not([type=hidden]):not([type=submit]):not([type=button]),select,textarea")].filter((f) => (rendered(f) || ((f.type === "radio" || f.type === "checkbox") && f.labels && [...f.labels].some(rendered))) && !f.closest("#__jf_status"));  // LinkedIn hides the radio input itself, only its label shows
-    const empty = fields.filter((f) => (f.type === "radio" || f.type === "checkbox" ? false : !clean(f.value))).length;
+    const fields = [...root.querySelectorAll("input:not([type=hidden]):not([type=submit]):not([type=button]),select,textarea,[contenteditable]:not([contenteditable=false]),[role=textbox]:not(input):not(textarea)")].filter((f) => (rendered(f) || ((f.type === "radio" || f.type === "checkbox") && f.labels && [...f.labels].some(rendered))) && !f.closest("#__jf_status"));  // LinkedIn hides the radio input itself, only its label shows
+    const empty = fields.filter((f) => (f.type === "radio" || f.type === "checkbox" ? false : !clean(f.value !== undefined ? f.value : f.innerText))).length;
     // "Applied" shown as a plain span/div (Naukri, LinkedIn "Applied 2d ago"), not a button the list above would hold.
     const already = !dialog && [...document.querySelectorAll("button,div,span,a,p")].some((e) => {
       if (e.childElementCount > 1 || e.closest("#__jf_status, nav, aside, header, footer, [role=navigation], a[href]")) return false;  // a nav link "Applied" is not this job's state
@@ -146,6 +146,7 @@
     });
     return {
       already, url: location.href, title: document.title, items, dialog: !!dialog, fields: fields.length, empty_fields: empty,
+      empty_required: emptyRequired(), busy: busyReason(),
       blocked: blockedState(), text: clean(root.innerText).slice(0, 2500), full_text: clean(document.body.innerText).slice(0, 8000),
     };
   }
@@ -161,22 +162,64 @@
     return true;
   }
 
+  // The QUESTION of a control in words (never its name/id): label, aria, legend, or the newest bot message of a chat drawer.
+  function questionOf(el) {
+    const chat = el.closest('[class*="chatbot" i], [class*="chat-bot" i], [id*="chatbot" i]');
+    if (chat) {
+      const m = [...chat.querySelectorAll('[class*="botMsg" i], [class*="bot-msg" i], [class*="botItem" i], [class*="bot_msg" i]')].filter((x) => clean(x.innerText).length > 3).pop();
+      if (m) return clean(m.innerText).slice(0, 90);
+    }
+    const ids = el.getAttribute("aria-labelledby");
+    const byIds = ids ? clean(ids.split(/\s+/).map((i) => (document.getElementById(i) || {}).innerText || "").join(" ")) : "";
+    const fs = el.closest("fieldset"), lg = fs && fs.querySelector("legend");
+    return (byIds || clean(el.getAttribute("aria-label")) || clean(el.labels && el.labels[0] && el.labels[0].innerText) || clean(lg && lg.innerText) ||
+            clean(el.placeholder) || "a question without a readable label").slice(0, 90);
+  }
+
+  // Required questions still unanswered in the open form / drawer. Also chat drawers (Naukri's recruiter questions): an empty answer box or a
+  // radio group with nothing chosen there IS a required, unsent answer, whatever the markup says. Contenteditable boxes count too.
   function emptyRequired() {
     const root = currentDialog() || document;
     const out = [];
     const shown = (n) => n && n.getClientRects().length > 0 && getComputedStyle(n).visibility !== "hidden";
-    root.querySelectorAll("input, select, textarea").forEach((el) => {
+    const inChat = (el) => !!el.closest('[class*="chatbot" i], [class*="chat-bot" i], [id*="chatbot" i]');
+    const doneGroups = new Set();
+    root.querySelectorAll("input, select, textarea, [contenteditable]:not([contenteditable=false]), [role=textbox]:not(input):not(textarea)").forEach((el) => {
       if (el.closest("#__jf_status")) return;
-      const req = el.required || el.getAttribute("aria-required") === "true";
-      if (!req || el.disabled || el.type === "hidden" || el.type === "file") return;
+      const req = el.required || el.getAttribute("aria-required") === "true" || inChat(el);
+      if (!req || el.disabled || el.type === "hidden" || el.type === "file" || el.type === "submit" || el.type === "button") return;
       if (!shown(el) && !(el.labels && [...el.labels].some(shown))) return;
       if (el.type === "radio") {
-        if (!root.querySelector(`input[type=radio][name="${CSS.escape(el.name)}"]:checked`)) out.push(el.name);
+        const key = el.name || questionOf(el);
+        if (doneGroups.has(key)) return;
+        doneGroups.add(key);
+        const group = el.name ? root.querySelectorAll(`input[type=radio][name="${CSS.escape(el.name)}"]`) : [el];
+        if (![...group].some((r) => r.checked)) out.push(questionOf(el));
       } else if (el.type === "checkbox") {
-        if (!el.checked) out.push((el.labels && el.labels[0] && clean(el.labels[0].innerText)) || el.name || "checkbox");
-      } else if (!clean(el.value)) {
-        out.push(clean((el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute("aria-label") || el.name || el.id).slice(0, 60));
+        if (!inChat(el) && !el.checked) out.push((el.labels && el.labels[0] && clean(el.labels[0].innerText)) || questionOf(el));
+      } else if (!clean(el.isContentEditable || el.getAttribute("role") === "textbox" ? el.innerText : el.value)) {
+        out.push(questionOf(el));
       }
+    });
+    // Custom widgets (Google Forms dropdowns / radio + checkbox groups are divs): required and nothing chosen. Nov 26: a Google Form
+    // looped fill -> Submit -> "This is a required question" 15 times because these were invisible to this check.
+    root.querySelectorAll('[role=listbox][aria-required=true], [role=radiogroup][aria-required=true], [role=group][aria-required=true], [role=combobox][aria-required=true]').forEach((w) => {
+      if (!shown(w) || w.closest("#__jf_status")) return;
+      // Native controls inside the widget count too: Indeed wraps plain <input type=radio> in role=radiogroup aria-required, and a checked
+      // native radio has no aria-checked (Nov 27: Genpact/Capco were parked 10 min each with every question answered).
+      const chosen = w.querySelector('[aria-selected=true]:not([data-value=""]), [aria-checked=true], input[type=radio]:checked, input[type=checkbox]:checked') ||
+        [...w.querySelectorAll("select, input:not([type=radio]):not([type=checkbox]):not([type=hidden]), textarea")].some((c) => clean(c.value)) ||
+        (w.getAttribute("role") === "combobox" && clean(w.value || w.innerText) && !/^(choose|select)\b/i.test(clean(w.innerText)));
+      if (!chosen) out.push(questionOf(w) || clean(w.getAttribute("aria-label") || "") || "a required choice");
+    });
+    // The page itself says something is missing ("This is a required question", "This field is required"): believe the page.
+    root.querySelectorAll('[role=alert], [aria-live], [class*="error" i], [id*="error" i]').forEach((e) => {
+      const t = clean(e.innerText);
+      if (!t || t.length > 120 || !shown(e) || e.closest("#__jf_status")) return;
+      if (!/this is a required question|this (field|question) is required|required field|please (fill|select|choose|answer)/i.test(t)) return;
+      const q = e.closest('[role=listitem], fieldset, [class*="question" i], [class*="field" i]');
+      const head = q && (q.querySelector('[role=heading], legend, label') || q);
+      out.push(clean(head ? head.innerText : t).split(/\*|\n/)[0].slice(0, 120) || t);
     });
     return [...new Set(out)];
   }
@@ -193,32 +236,31 @@
       document.documentElement.appendChild(host);
     }
     const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-    const accent = waiting ? "#f59e0b" : "#34d399";
+    const accent = waiting ? "#f2b246" : "#6ea0ff";
     const min = host.dataset.min === "1";
     host.shadowRoot.innerHTML = `
       <style>
         *{box-sizing:border-box}
-        .box{font:13px/1.45 "Segoe UI",system-ui,sans-serif;background:#0f1720;color:#e8eef5;border:1px solid #243042;border-radius:14px;
-             width:${min ? "auto" : "304px"};box-shadow:0 12px 36px rgba(0,0,0,.45);overflow:hidden}
-        .hd{display:flex;align-items:center;gap:8px;padding:9px 10px 9px 12px;border-bottom:${min ? "0" : "1px solid #1c2735"}}
-        .logo{width:22px;height:22px;border-radius:6px;background:#34d399;color:#052419;font:800 10px/22px "Segoe UI",sans-serif;text-align:center}
+        .box{font:13.5px/1.45 system-ui,"Segoe UI",sans-serif;background:#151820;color:#eef0f4;border:1px solid #2a3040;border-radius:${min ? "999px" : "18px"};
+             width:${min ? "auto" : "300px"};box-shadow:0 14px 40px rgba(0,0,0,.5);overflow:hidden}
+        .hd{display:flex;align-items:center;gap:9px;padding:${min ? "8px 8px 8px 14px" : "12px 10px 4px 14px"}}
+        .dot{width:9px;height:9px;border-radius:50%;background:${accent};animation:p 1.6s infinite;flex:none}
+        @keyframes p{50%{opacity:.4}}
         .name{font-weight:700;letter-spacing:-.01em}
-        .dot{width:8px;height:8px;border-radius:50%;background:${accent};box-shadow:0 0 0 0 ${accent};animation:p 1.6s infinite}
-        @keyframes p{70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
         .sp{flex:1}
-        .min{border:0;background:none;color:#93a3b6;cursor:pointer;font:700 16px/1 inherit;padding:2px 6px;border-radius:6px}
-        .min:hover{background:#1c2735;color:#fff}
-        .bd{padding:10px 12px 12px;display:${min ? "none" : "grid"};gap:10px}
-        .msg{color:#c2ccd8;word-break:break-word}
+        .min{border:0;background:none;color:#8a90a0;cursor:pointer;font:700 16px/1 inherit;padding:3px 8px;border-radius:8px}
+        .min:hover{background:#232838;color:#fff}
+        .bd{padding:2px 14px 14px;display:${min ? "none" : "grid"};gap:12px}
+        .msg{color:#c9cfdb;word-break:break-word;font-size:14px}
         .row{display:flex;gap:6px;flex-wrap:wrap}
-        button.a{font:inherit;font-weight:600;border:1px solid #34414f;border-radius:999px;padding:6px 14px;cursor:pointer;background:#17212d;color:#e8eef5}
-        button.a:hover{border-color:#93a3b6}
-        button.go{background:#34d399;border-color:#34d399;color:#052419}
-        button.stop{color:#ff8a80;border-color:#5a2a2b;background:transparent}
-        button:focus-visible{outline:2px solid #34d399;outline-offset:2px}
+        button.a{font:inherit;font-weight:600;font-size:13px;border:1px solid #3a4153;border-radius:999px;padding:6px 14px;cursor:pointer;background:#1d2230;color:#eef0f4}
+        button.a:hover{border-color:#8a90a0}
+        button.go{background:#eef0f4;border-color:#eef0f4;color:#0d0f13}
+        button.stop{color:#ff6b75;border-color:#4a2a30;background:transparent}
+        button:focus-visible{outline:2px solid #6ea0ff;outline-offset:2px}
       </style>
       <div class="box" role="status" aria-live="polite">
-        <div class="hd"><span class="logo">JF</span><span class="name">FresherPilot</span><span class="dot"></span><span class="sp"></span>
+        <div class="hd"><span class="dot"></span><span class="name">${min ? esc(String(text || "FresherPilot").slice(0, 38)) : waiting ? "FresherPilot needs you" : "FresherPilot is applying"}</span><span class="sp"></span>
           <button class="min" data-a="min" aria-label="${min ? "Expand" : "Minimize"}">${min ? "+" : "-"}</button></div>
         <div class="bd"><div class="msg">${esc(text)}</div>
           <div class="row">${waiting ? '<button class="a go" data-a="continue">Continue</button><button class="a" data-a="skip">Skip job</button>' : ""}<button class="a stop" data-a="stop">Stop</button></div></div>
@@ -249,5 +291,94 @@
     return true;
   }
 
-  window.__jfAgent = { snapshot, click, emptyRequired, waitReady, blockedState, showStatus, scrollThrough };
+  // ---- EYES (vision rescue, Nov 26): numbered red boxes on every visible clickable / fillable element (an open dialog's
+  // elements first), screenshot taken by background.js, the vision model answers with a box number, boxAct acts on it.
+  function markBoxes(maxN = 70, focusFirstProblem = true) {
+    clearBoxes(true);
+    // our own status panel must not be in the screenshot (Nov 26: vision read "Answer: ..." in it as the page's question)
+    const panel = document.getElementById("__jf_status");
+    if (panel) { panel.dataset.vxHidden = panel.style.display || "-"; panel.style.display = "none"; }
+    if (focusFirstProblem) {   // bring the problem into view: the first field with an error / still-empty required field
+      const bad = document.querySelector('[aria-invalid="true"], .error input, .has-error input, [class*="error" i] input') ||
+        [...document.querySelectorAll("input[required], select[required], textarea[required], [aria-required=true]")].find((e) => !e.value);
+      if (bad) bad.scrollIntoView({ block: "center" });
+    }
+    const sel = 'input:not([type=hidden]),select,textarea,button,a[href],[role=button],[role=option],[role=combobox],[role=checkbox],[role=radio],' +
+                '[role=menuitem],[role=tab],[role=switch],[role=listbox] li,[contenteditable=true],[onclick],label';
+    const dlg = currentDialog();
+    const pool = [...(dlg ? dlg.querySelectorAll(sel) : []), ...document.querySelectorAll(sel)];
+    const vw = innerWidth, vh = innerHeight, out = [], seen = new Set();
+    for (const el of pool) {
+      if (out.length >= maxN) break;
+      if (seen.has(el) || el.closest("[data-vx]") || el.closest("#__jf_status")) continue;
+      seen.add(el);
+      if (el.tagName === "LABEL" && el.querySelector(sel.replace(/,label$/, ""))) continue;   // the control inside gets the box
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+      const st = getComputedStyle(el);
+      if (st.visibility === "hidden" || st.display === "none" || +st.opacity === 0) continue;
+      const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2)), cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
+      const top = document.elementFromPoint(cx, cy);
+      const covered = !!top && !(el === top || el.contains(top) || top.contains(el));
+      const n = out.length + 1;
+      el.setAttribute("data-vx", String(n));
+      const b = document.createElement("div");
+      b.setAttribute("data-vx-box", "1");
+      b.style.cssText = `position:fixed;left:${r.left - 2}px;top:${r.top - 2}px;width:${r.width + 4}px;height:${r.height + 4}px;` +
+                        "border:2px solid #e00;pointer-events:none;z-index:2147483647;box-sizing:border-box";
+      const t = document.createElement("span");
+      t.textContent = String(n);
+      t.style.cssText = "position:absolute;right:0;top:0;background:#e00;color:#fff;font:bold 11px Arial;padding:0 3px;line-height:13px";
+      b.appendChild(t);
+      document.documentElement.appendChild(b);
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      const own = (type === "checkbox" || type === "radio") ? clean([...(el.labels || [])].map((l) => l.innerText).join(" ")) : "";
+      const text = clean(type === "password" ? "" : (own || el.innerText || (type === "checkbox" || type === "radio" ? "" : el.value) || el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("placeholder") || "")).slice(0, 60);
+      out.push({ n, tag: el.tagName.toLowerCase(), type, role: el.getAttribute("role") || "", text, q: clean(questionOf(el) || "").slice(0, 90),
+                 covered, checked: !!el.checked, value: type === "password" ? "" : clean(el.value || "").slice(0, 40),
+                 in_dialog: !!(dlg && dlg.contains(el)), disabled: !!(el.disabled || el.getAttribute("aria-disabled") === "true") });
+    }
+    return out;
+  }
+
+  function clearBoxes(stamps = false) {
+    document.querySelectorAll("[data-vx-box]").forEach((e) => e.remove());
+    const panel = document.getElementById("__jf_status");
+    if (panel && panel.dataset.vxHidden) { panel.style.display = panel.dataset.vxHidden === "-" ? "" : panel.dataset.vxHidden; delete panel.dataset.vxHidden; }
+    if (stamps) document.querySelectorAll("[data-vx]").forEach((e) => e.removeAttribute("data-vx"));
+    return true;
+  }
+
+  // Act on box n: click / type value / tick / pick an option of a native select. Returns what happened in words.
+  function boxAct(n, action, value) {
+    const el = document.querySelector(`[data-vx="${n}"]`);
+    if (!el) return "box gone";
+    el.scrollIntoView({ block: "center" });
+    if (action === "type") {
+      if (el.tagName === "SELECT") {
+        const want = String(value || "").toLowerCase().trim();
+        const opt = [...el.options].find((o) => o.text.toLowerCase().trim() === want) || [...el.options].filter((o) => o.text.toLowerCase().includes(want)).length === 1 && [...el.options].find((o) => o.text.toLowerCase().includes(want));
+        if (!opt) return "no such option";
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, opt.value);
+      } else if (el.isContentEditable) {
+        el.focus();
+        el.textContent = String(value || "");
+      } else {
+        el.focus();
+        const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, String(value || ""));
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      el.dispatchEvent(new Event("blur", { bubbles: true }));
+      lastMutation = performance.now();
+      return "typed";
+    }
+    if (el.tagName === "A" && el.target === "_blank") el.removeAttribute("target");
+    el.click();
+    lastMutation = performance.now();
+    return "clicked";
+  }
+
+  window.__jfAgent = { snapshot, click, emptyRequired, waitReady, blockedState, showStatus, scrollThrough, markBoxes, clearBoxes, boxAct };
 })();

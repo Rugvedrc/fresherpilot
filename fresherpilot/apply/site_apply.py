@@ -29,19 +29,22 @@ STATE: dict[str, Any] = {"running": False, "current": None, "done": 0, "applied"
 _worker: threading.Thread | None = None
 _proc: subprocess.Popen | None = None   # the running company-site job (so Stop can kill it)
 _cancel = False
-_MAX_MINUTES = 8                     # one job's time limit (the form-filling itself; a waiting window is left alone)
+_IDLE_MINUTES = 5                    # no output from the runner for this long = it is hung
+_MAX_MINUTES = 25                    # hard cap per job (Nov 26: 12 killed real multi-page Workday runs that were still making progress, e.g. Amadeus;
+                                     # circling pages are ended earlier by the engine's own no-progress watchdog: same page 14 looks / 4 min). Older note: (owner, Nov 23: fast. A real Workday run takes 2-8 min; one going in circles (Oracle 'Languages' step, 25 min) is ended and the next job starts; a waiting window is left alone)
 
 
 def live_for(ats: str) -> bool:
-    """Press the final Submit only on the portals whose flow was verified; elsewhere you press it."""
+    """Press the final Submit on every portal by default (Nov 20: with "verified" only, Workday/Zoho/Taleo... always stopped at "needs you" = ~0 applications).
+    "verified" limits it to Greenhouse/Lever/Ashby, "never" = fill only."""
     from fresherpilot.apply import autoapply, route
 
     prefs = autoapply.load_prefs()
-    mode = str(prefs.get("site_submit", "verified"))   # verified (default) | all | never
+    mode = str(prefs.get("site_submit", "all"))   # all (default: the engine only reports "applied" when the page confirms it) | verified (Greenhouse/Lever/Ashby only) | never
     return mode == "all" or (mode == "verified" and ats in route.READY_ATS)
 
 
-DAILY_CAP_DEFAULT = 25   # company-site applications per day: each costs ~35-50k AI tokens (measured Nov 18), the free AI budget cannot carry more
+DAILY_CAP_DEFAULT = 0   # 0 = no cap (owner, Nov 23). Each application costs ~35-50k AI tokens (measured Nov 18): set pref site_daily_cap in autoapply_prefs to bring a cap back
 
 
 def _within_daily_cap(uid: str) -> bool:
@@ -89,14 +92,23 @@ def enqueue(job: dict[str, Any], url: str, why: str = "", manual: bool = False) 
     # emoji headlines) or a post with no company
     if not company or company.lower() in ("unknown", "n/a", "na") or re.search(r"hiring (drive|2026|2027)|mega hiring|\d+ openings?|openings!|walk-?in|[🚀🚨🔥📢]", title, re.I):
         return "skipped"
+    if not manual:
+        from fresherpilot.apply import attempts
+
+        if not attempts.allowed(uid)[0]:   # saved on disk: survives app restarts (SEEN below does not)
+            return "skipped"
     if not _within_daily_cap(uid) and not manual:
         return "capped"
     key = "k:" + re.sub(r"[^a-z0-9]+", " ", (company + " " + re.sub(r"\|.*$", "", title)).lower()).strip()   # the same posting from two feeds
+    # the same posting under another spelling of the company ("0080 Signify-CLS" via freehire vs "Signify", Nov 24) or the same apply link
+    words = [w for w in re.findall(r"[a-z]{3,}", company.lower()) if w not in ("ltd", "pvt", "private", "limited", "inc", "llc", "the", "india", "global", "technologies", "solutions", "services", "group", "corp", "company")]
+    key2 = "c:" + (max(words, key=len) if words else "") + "|" + re.sub(r"[^a-z0-9]+", " ", re.sub(r"\|.*$", "", title).lower()).strip()
+    key3 = "u:" + route.normalize_url(url).lower()
     with _lock:
-        if not manual and (now - SEEN.get(uid, 0) < 24 * 3600 or now - SEEN.get(key, 0) < 24 * 3600):
+        if not manual and any(now - SEEN.get(k, 0) < 24 * 3600 for k in (uid, key, key2, key3)):
             return "exists"
-        SEEN[uid] = now
-        SEEN[key] = now
+        for k in (uid, key, key2, key3):
+            SEEN[k] = now
         QUEUE.append({"uid": uid, "url": route.normalize_url(url), "title": job.get("title") or "",
                       "company": job.get("employer") or job.get("company") or "", "ats": route.ats_of(url), "why": why})
         global _worker
@@ -130,7 +142,13 @@ def status() -> dict[str, Any]:
 
 
 def _work() -> None:
+    from fresherpilot.core import power
+
     while True:
+        if not power.is_on():   # paused: the queue keeps its jobs and the next one starts when the system is turned on again
+            with _lock:
+                STATE.update(running=False, current=None)
+            power.wait_on()
         with _lock:
             if not QUEUE:
                 STATE.update(running=False, current=None)
@@ -153,13 +171,23 @@ def _work() -> None:
         _finish(item, status_, detail)
         with _lock:
             STATE["done"] += 1
-        time.sleep(2)
+        time.sleep(0.3)
 
 
 def _run_one(item: dict[str, Any]) -> tuple[str, str]:
     live = live_for(item["ats"])
     cmd = [sys.executable, "-u", "-m", "scripts.apply_site", "--url", item["url"], "--title", item["title"],
            "--company", item["company"], "--uid", item["uid"]] + (["--live"] if live else [])
+    try:   # the job's tailored resume (switch on), same file name as the master; '' = the master
+        from fresherpilot.apply import tailor
+        from fresherpilot.server import _jobs_by_uids
+
+        job = next(iter(_jobs_by_uids({item["uid"]})), None)
+        tailored = tailor.upload_copy(job, item["uid"]) if job else ""
+        if tailored:
+            cmd += ["--resume", tailored]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[tailor] {item.get('uid')}: {exc}")
     proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                             errors="replace", env={**__import__("os").environ, "PYTHONIOENCODING": "utf-8"})
     global _proc
@@ -167,10 +195,28 @@ def _run_one(item: dict[str, Any]) -> tuple[str, str]:
     result: dict[str, Any] | None = None
     got = threading.Event()
     end = time.time() + _MAX_MINUTES * 60
+    last_out = [time.time()]
+
+    # Every runner line also goes to logs/site_runs/<uid>.log (Nov 27: Kyndryl "went silent for 5 min" and nothing showed where: the lines
+    # lived only in memory and the console was not saved). Old files are trimmed by core/retention.
+    log_dir = ROOT / "logs" / "site_runs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        run_log = open(log_dir / (re.sub(r"[^\w.-]+", "_", str(item.get("uid") or "job"))[:80] + ".log"), "a", encoding="utf-8")
+        run_log.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} {item.get('company')} | {item.get('title')} | {item.get('url')}\n")
+    except OSError:
+        run_log = None
 
     def read() -> None:
         nonlocal result
         for line in proc.stdout or []:
+            last_out[0] = time.time()
+            if run_log:
+                try:
+                    run_log.write(time.strftime("%H:%M:%S ") + line if line.endswith("\n") else time.strftime("%H:%M:%S ") + line + "\n")
+                    run_log.flush()
+                except (OSError, ValueError):
+                    pass
             if not line.startswith("RESULT "):   # the runner's own progress lines, shown live on the Auto-apply page
                 txt = re.sub(r"^\s*\d+s\s*", "", line.strip())[:170]
                 if txt:
@@ -186,17 +232,56 @@ def _run_one(item: dict[str, Any]) -> tuple[str, str]:
         got.set()           # the process ended without a result
 
     threading.Thread(target=read, daemon=True).start()
-    got.wait(max(1.0, end - time.time()))
+    while not got.wait(2.0):   # progress-based: a job that keeps working is never cut off, a silent one is
+        if _cancel or time.time() > end or time.time() - last_out[0] > _IDLE_MINUTES * 60:
+            break
     if result is None:
         try:
-            proc.kill()
-        except OSError:
+            if sys.platform == "win32":   # the runner and the Chrome window it opened
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+            else:
+                proc.kill()
+        except Exception:  # noqa: BLE001
             pass
-        return "failed", f"no result within {_MAX_MINUTES} minutes (killed)"
+        if _cancel:
+            return "failed", "stopped by you"
+        if proc.poll() is not None and not _cancel and time.time() - last_out[0] <= _IDLE_MINUTES * 60 and time.time() <= end:
+            return "failed", "the runner stopped without a result (see the last steps)"
+        if time.time() - last_out[0] > _IDLE_MINUTES * 60:
+            return "failed", f"the runner went silent for {_IDLE_MINUTES} min (killed)"
+        return "failed", f"the runner was still working after {_MAX_MINUTES} min (killed)"
     return str(result.get("status") or "failed"), str(result.get("detail") or "")
 
 
 _OUTCOME = {"applied": "applied", "closed": "skipped", "already_applied": "skipped"}
+
+
+def _confirm_mail_later(item: dict[str, Any]) -> None:
+    """After a real submit: look for the portal's "application received" mail in a background thread (second proof, never blocks the next job)."""
+    started = time.time()
+
+    def work() -> None:
+        try:
+            import sys
+
+            root = str(Path(__file__).resolve().parents[2] / "github_reader")
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from urllib.parse import urlparse
+
+            from applybot import mail as _mail
+            from fresherpilot.apply import applicant, autoapply
+
+            if not _mail.configured():
+                return
+            subj = _mail.wait_confirmation(urlparse(str(item.get("url") or "")).hostname or "", started - 60, brands=[item.get("company", "")], minutes=4)
+            note = "auto-applied on the company site | confirmation e-mail received: " + subj if subj else "auto-applied on the company site | no confirmation e-mail seen in 4 min"
+            applicant.set_application(item["uid"], "applied", note=note)
+            autoapply._log("confirmed" if subj else "unconfirmed", {"uid": item["uid"], "title": item.get("title"), "company": item.get("company")}, note, item["uid"])
+        except Exception:  # noqa: BLE001 - a proof that cannot be looked up never matters to the application
+            pass
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _finish(item: dict[str, Any], status_: str, detail: str) -> None:
@@ -208,6 +293,13 @@ def _finish(item: dict[str, Any], status_: str, detail: str) -> None:
     label = {"applied": f"company site (Playwright): {detail[:160]}", "needs_you": f"needs you: {detail}", "blocked": f"needs you (bot check): {detail}"}.get(
         status_, detail)
     autoapply._log(event, {"uid": uid, "title": item["title"], "company": item["company"]}, label, uid)
+    try:   # typed outcome per job, so automatic runs respect the retry budgets (needs_you is never retried by itself)
+        from fresherpilot.apply import attempts
+
+        code = {"applied": "applied", "needs_you": "needs_you", "blocked": "needs_you"}.get(status_) or attempts.classify_detail(event, detail)
+        attempts.record(uid, code, detail)
+    except Exception:  # noqa: BLE001
+        pass
     with _lock:
         if status_ == "applied":
             STATE["applied"] += 1
@@ -217,6 +309,7 @@ def _finish(item: dict[str, Any], status_: str, detail: str) -> None:
             STATE["failed"] += 1
     if status_ == "applied":
         applicant.set_application(uid, "applied", note="auto-applied on the company site")
+        _confirm_mail_later(item)
         try:
             from fresherpilot.jobs import visited
             from fresherpilot.server import _jobs_by_uids

@@ -301,6 +301,210 @@ def indeed(queries: list[str], places: list[str], hours: float) -> list[dict[str
     return list(jobs.values())
 
 
+# ---------------------------------------------------------------- Naukri (its own JSON search, free)
+# Nov 24 2026: python-jobspy (>= 1.4) signs Naukri's own search requests ("nkparam" header, RSA of a timestamp) with a
+# browser TLS fingerprint (curl_cffi), so naukri.com's JSON search answers without Apify. Measured from the laptop:
+# 30 jobs in 8 s, experience=0 filtered by Naukri itself, details (full description) ~0.2 s each. Naukri answers
+# 406 ("recaptcha required") when an address asks too often: NaukriBlocked -> the board pauses (live_poller).
+
+class NaukriBlocked(Exception):
+    pass
+
+
+_nk_throttle = _Throttle(4.0)   # Nov 25: 2 s led to a captcha (406) within hours
+_NK_SEARCH = "https://www.naukri.com/jobapi/v3/search"
+_NK_JOB = "https://www.naukri.com/jobapi/v4/job/"
+
+
+def _nk_session():
+    from curl_cffi import requests as cr
+
+    return cr.Session(impersonate="chrome", timeout=30)
+
+
+def _nk_get(session, url: str, params: dict[str, Any] | None, page: str, app_id: str) -> dict[str, Any]:
+    from jobspy.naukri.util import generate_nkparam
+
+    _nk_throttle.wait()
+    r = session.get(url, params=params, headers={"appid": app_id, "systemid": "Naukri", "nkparam": generate_nkparam(page)})
+    if r.status_code == 406:
+        raise NaukriBlocked("Naukri asks for a captcha (406): too many requests from this address")
+    if r.status_code >= 400:
+        raise RuntimeError(f"Naukri HTTP {r.status_code}")
+    return r.json()
+
+
+def _nk_label(job: dict[str, Any], kind: str) -> str:
+    for p in job.get("placeholders") or []:
+        if p.get("type") == kind:
+            return str(p.get("label") or "")
+    return ""
+
+
+def naukri(terms: list[str], places: list[str], hours: float, skip_ids: set[str] | None = None,
+           experience: str = "0", max_pages: int = 3, keep=None) -> list[dict[str, Any]]:
+    """Naukri jobs posted in the last `hours` for each search term (newest first, stopping at a page of known jobs),
+    in the same shape as the Apify feed (apify_jobs._naukri_feed: same id = no duplicate with the cloud's copy).
+    keep(title) False = the free title rules drop it: its full post is not opened (the card is still returned, so it
+    counts as known and the rules reject it for free)."""
+    from fresherpilot.jobs.apify_jobs import _naukri_feed
+
+    skip = set(skip_ids or ())
+    cities = [p for p in places if p not in ("Remote", "India")]
+    location = ", ".join([c.lower() for c in cities] + (["remote"] if "Remote" in places else []))
+    cutoff = time.time() - hours * 3600
+    session = _nk_session()
+    found: dict[str, tuple[dict[str, Any], str]] = {}
+    errors: list[str] = []
+    for term in terms:
+        params = {"noOfResults": 20, "urlType": "search_by_keyword", "searchType": "adv", "keyword": term,
+                  "sort": "f", "jobAge": max(1, min(7, int((hours + 23) // 24)))}
+        if experience != "":
+            params["experience"] = experience
+        if location:
+            params["location"] = location
+        for page in range(1, max_pages + 1):
+            try:
+                data = _nk_get(session, _NK_SEARCH, params | {"pageNo": page}, "srp", "109")
+            except NaukriBlocked:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{term}: {exc}")
+                break
+            rows = data.get("jobDetails") or []
+            fresh = [r for r in rows if (r.get("createdDate") or 0) / 1000 >= cutoff]
+            new = [r for r in fresh if str(r.get("jobId")) not in skip and str(r.get("jobId")) not in found]
+            for r in new:
+                found[str(r["jobId"])] = (r, term)
+            if not rows or len(fresh) < len(rows) or not new or len(rows) < 20:
+                break  # past the window, a page of known jobs, or the last page
+    jobs: list[dict[str, Any]] = []
+    for jid, (row, _term) in found.items():
+        item: dict[str, Any] = {
+            "jobId": jid, "title": row.get("title"), "companyName": row.get("companyName"),
+            "location": _nk_label(row, "location"), "experienceText": row.get("experienceText") or _nk_label(row, "experience"),
+            "salary": _nk_label(row, "salary"),
+            "createdDate": datetime.fromtimestamp((row.get("createdDate") or 0) / 1000, timezone.utc).isoformat(),
+            "skills": [s.strip() for s in str(row.get("tagsAndSkills") or "").split(",") if s.strip()],
+            "portalUrl": "https://www.naukri.com" + str(row.get("jdURL") or "") if row.get("jdURL") else "",
+            "shortDescription": row.get("jobDescription") or "", "companyApplyJob": row.get("companyApplyJob"),
+        }
+        if keep is not None and not keep(str(row.get("title") or "")):
+            job = _naukri_feed(item)
+            if job:
+                jobs.append(job)
+            continue
+        try:  # full description, job type, department: the AI check and the internship rule need them
+            d = _nk_get(session, _NK_JOB + jid, None, jid, "121").get("jobDetails") or {}
+            item.update(description=d.get("description") or "", jobType=d.get("jobType"), employmentType=d.get("employmentType"),
+                        functionalArea=d.get("functionalArea"), internship=d.get("internship"))
+            if d.get("keySkills"):
+                ks = d["keySkills"]
+                names = [k.get("label") for grp in (ks.get("preferred") or [], ks.get("other") or []) for k in grp] if isinstance(ks, dict) else []
+                item["skills"] = [n for n in names if n] or item["skills"]
+        except NaukriBlocked:
+            raise
+        except Exception as exc:  # noqa: BLE001 — keep the card (short text); the AI still judges it
+            errors.append(f"job {jid}: {exc}")
+        job = _naukri_feed(item)
+        if job:
+            jobs.append(job)
+    if not jobs and errors and not found:
+        raise RuntimeError(errors[0][:200])
+    return jobs
+
+
+# ---------------------------------------------------------------- freehire.me (free public job API)
+# Nov 24 2026: strelov1/freehire crawls company ATS pages (Workday, Phenom, Oracle, SuccessFactors, Greenhouse...) and
+# boards we don't read (Hirist, Foundit, Shine, Cutshort, Jobgether...). Keyless public API for personal use, 300
+# requests/min. Measured: ~1,700 India tech postings/day that are not from boards we read ourselves.
+
+_FH_URL = "https://freehire.me/api/v1/jobs/search"
+# we read the first five directly (faster, full data); jobleads = a European aggregator re-posting LinkedIn (253 of 479 in 6 h)
+_FH_OWN_BOARDS = "linkedin,naukri,indeed,internshala,wellfound,jobleads"
+_FH_CATEGORIES = ("backend,ml_ai,ai_engineering,data_science,data_engineering,data_analytics,software_engineering,"
+                  "fullstack,frontend,devops,sre,qa,mobile,security")
+# job boards (anything else freehire lists is a company's own career site -> source "Careers")
+_FH_BOARDS = {"hirist", "foundit", "shine", "cutshort", "jobgether", "jobleads", "unstop", "telegram", "startupjobs", "instahyre",
+              "glassdoor", "helixjobs", "pandape", "whatjobs", "remoteok", "weworkremotely", "himalayas", "remotive", "apna",
+              "timesjobs", "iimjobs", "updazz", "freshersworld", "monster"}
+_fh_throttle = _Throttle(1.0)
+
+
+def freehire(hours: float, skip_ids: set[str] | None = None, max_pages: int = 20, keep=None) -> list[dict[str, Any]]:
+    """India tech jobs freehire first saw in the last `hours` (newest first, stops at a page of known ones).
+    Senior / lead / staff postings and our own boards are excluded by freehire's filters. Search results carry only
+    ~1,000 characters of description: jobs that `keep(job)` accepts (free title / city rules) get the full text."""
+    skip = set(skip_ids or ())
+    days = max(1, min(30, int((hours + 23) // 24)))
+    cutoff = datetime.now(timezone.utc).timestamp() - hours * 3600
+    out: list[dict[str, Any]] = []
+    for page in range(max_pages):
+        params = {"countries": "IN", "category": _FH_CATEGORIES, "seniority_exclude": "senior,lead,staff,principal,c_level,middle",
+                  "source_exclude": _FH_OWN_BOARDS, "open_within_days": days, "sort": "created_at", "order": "desc",
+                  "limit": 100, "offset": page * 100}
+        _fh_throttle.wait()
+        r = requests.get(_FH_URL, params=params, headers=_HEADERS, timeout=40)
+        if r.status_code == 429:
+            raise Blocked("freehire rate limit (429)")
+        r.raise_for_status()
+        rows = r.json().get("data") or []
+        new = 0
+        for x in rows:
+            seen = _parse_date(x.get("created_at"))
+            if seen and seen.timestamp() < cutoff:
+                continue
+            jid = "fh-" + str(x.get("public_slug") or "")
+            if jid == "fh-" or jid in skip:
+                continue
+            new += 1
+            job = _freehire_job(x, jid)
+            if not job:
+                continue
+            if len(job["description"]) >= 900 and (keep is None or keep(job)):
+                try:
+                    _fh_throttle.wait()
+                    d = requests.get(f"https://freehire.me/api/v1/jobs/{x['public_slug']}", headers=_HEADERS, timeout=30).json().get("data") or {}
+                    if len(str(d.get("description") or "")) > 900:
+                        job["description"] = strip_html(str(d["description"]))
+                except Exception:  # noqa: BLE001 — keep the short text
+                    pass
+            out.append(job)
+        oldest = _parse_date(rows[-1].get("created_at")) if rows else None
+        if len(rows) < 100 or not new or (oldest and oldest.timestamp() < cutoff):
+            break
+    return out
+
+
+def _freehire_job(x: dict[str, Any], jid: str) -> dict[str, Any] | None:
+    title = strip_html(str(x.get("title") or "")).strip()
+    if not title:
+        return None
+    enr = x.get("enrichment") if isinstance(x.get("enrichment"), dict) else {}
+    years = enr.get("experience_years_min")
+    origin = str(x.get("source") or "")
+    posted = _parse_date(x.get("posted_at")) or _parse_date(x.get("created_at"))
+    board = origin.lower().split("-")[0] in _FH_BOARDS
+    return {
+        "id": jid,
+        "source": "Freehire" if board else "Careers",
+        "via_board": origin,
+        "title": title,
+        "company": strip_html(str(x.get("company") or "")) or "Unknown",
+        "location": str(x.get("location") or "") or ", ".join(x.get("cities") or []) or "India",
+        "experience": f"{years}+ years" if isinstance(years, (int, float)) and years > 0 else "Not specified",
+        "salary": "Not disclosed",
+        "posted": posted.date().isoformat() if posted else "",
+        "posted_days": _days_ago(posted),
+        "skills": [str(s) for s in (x.get("skills") or [])][:30],
+        "url": re.sub(r"[?&]utm_source=freehire\.me$", "", str(x.get("url") or "")),
+        "description": strip_html(str(x.get("description") or "")),
+        "work_type": str(x.get("employment_type") or ""),
+        # a company career page = company-site apply; a board link (Shine, Hirist...) is left to route.classify
+        "apply_mode": "" if board else "site",
+    }
+
+
 # ---------------------------------------------------------------- Internshala (public job pages)
 
 _IS_BASE = "https://internshala.com"
