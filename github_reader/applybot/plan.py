@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from . import brain
+from .answers import FORM_ONLY_LINE, form_only
 
 ACTS = ["set", "tick", "click", "upload", "code", "link", "wait", "ask", "done", "stop"]
 
@@ -71,12 +72,12 @@ _BLOCKS = {
         "DSA) and 7 for any other skill on the resume; never below 6 for a skill the resume mentions; on /5 give 4; on level lists pick Advanced for the core "
         "stack, Intermediate/Proficient otherwise, never Beginner/lowest for a skill he lists. Count project and internship use as experience with a skill. "
         "Fill every optional field the facts can answer (links, summary, why-us, strengths, notice period, expected salary) and write free-text answers strong "
-        "and specific from his real projects, internships and skills. Skills the resume does not mention stay honest.\n"),
+        "and specific from his real projects, internships and skills. Skills neither the resume nor the ALSO USES line mentions stay honest.\n"),
     "dates": (
         "- DATES: month/year dropdowns are separate fields (their label says which date). A work entry whose end month equals its start month (the Intern "
         "entry, 07/2026 to 07/2026) is entered as it is; if the page rejects it (end must be after start, same month not accepted, error on the end date), "
         "use that entry's end_month_alt / end_year_alt (August 2026) and carry on. Do not retry the rejected value.\n"),
-    "skills": "- Technology/skill checkboxes: tick only those the resume text mentions. 'None of the above' only if nothing applies.\n",
+    "skills": "- Technology/skill checkboxes: tick only those the resume text mentions or the ALSO USES line lists. 'None of the above' only if nothing applies.\n",
 }
 SYSTEM = _CORE + "\n" + "".join(_BLOCKS.values())   # the full text (tests / tools); calls use build_system(snap)
 
@@ -149,6 +150,8 @@ def facts_text(profile: dict[str, Any], limit_resume: int = 3500) -> str:
              f"Saved answers: {_j(profile.get('custom_answers') or {})}",
              f"EDUCATION ({len(edu)} entries, most recent first): {_j(edu)}",
              f"WORK EXPERIENCE ({len(exp)} entries, most recent first): {_j(exp)}"]
+    if form_only(profile):
+        lines.append(FORM_ONLY_LINE.format(", ".join(form_only(profile))))
     if limit_resume:
         lines.append(f"RESUME TEXT:\n{(profile.get('resume_text') or '')[:limit_resume]}")
     return "\n".join(lines)

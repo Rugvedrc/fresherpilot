@@ -31,3 +31,12 @@ Easy Apply tagging (Nov 5): approved LinkedIn jobs without `apply_mode` (old rea
   Mid-Senior label rule trusts fresh=true only with evidence / fresher wording / fresher title. explicit_years also reads lost-dash ranges ("0 3 years",
   "6 months 2 years") as their lower bound and ignores "5+ year working relationship". Back-test on 2,008 kept jobs: 2 flipped, 0 applied. Python and
   Worker agree on 1,500 real descriptions (this also caught a `const` reassignment that only fails at runtime).
+
+## Dec 3 2026: tailored resume audit (241 resumes)
+- Found: tools of a sibling bullet added to a bullet (the check was role-wide; 29 flagged), headline role and profile role differing (8), the same fact
+  printed twice (wrong `from`), generic profile on 80 resumes, the fit loop resetting the same 3-line summary 12 times (10), a skill in two rows (14),
+  large empty bottom (45), headline under 4 skills (16), unrequested near skills, owned skills listed as missing.
+- Fixed in `resume_builder` / `tailor` (PROMPT_VERSION 4): checks against the ONE source bullet (`_best_source`), `pick_role` + `with_role`, per-role
+  default summaries (`me.resume.summary_by_family`), `_salvage_summary`, `_grow` fills a page with room left, `_really_missing`, near skills need the JD.
+- `me.json` `skills.form_only`: used by every form path (`_unknown_tech_answer`, AI prompts, eyes, applybot `known_skill` / `_supported`), never the resume.
+- Replay of the 241 saved AI answers: 0 on every structural bug. About 80% of bullets still equal the original wording (safe, by design).

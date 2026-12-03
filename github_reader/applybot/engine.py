@@ -13,7 +13,7 @@ from typing import Any
 
 from . import actions as act
 from . import brain, cloud, mail, plancache
-from .answers import match_option, resolve
+from .answers import form_only, known_skill, match_option, resolve
 from .classify import APPLY_WORDS, CREATE_BTN, FINAL, NEXT, classify
 from .snap import locate, snapshot, state_key
 from .understand import wait_ready
@@ -291,7 +291,7 @@ class Run:
         """What the candidate HAS done / is (personal, education, experience, links, resume text). Not job_preferences: cities he would work in
         are not places he has worked."""
         return (json.dumps({k: self.profile.get(k) for k in ("personal", "education", "experience", "links")}, ensure_ascii=False)
-                + " " + str(self.profile.get("resume_text") or "")).lower()
+                + " " + ", ".join(form_only(self.profile)) + " " + str(self.profile.get("resume_text") or "")).lower()
 
     def _precheck_before_move(self) -> None:
         """Right before Next / Save / Submit: look at the page AS IT IS NOW (a field that was set earlier in the same plan redraws the form: Workday
@@ -1267,6 +1267,8 @@ class Run:
         # agreements / certifications / acknowledgements are statements about the candidate's own application, not skills: always tickable
         # (Workday "Yes, I have read and I certify" was refused as "the resume does not support ticking this" and blocked the whole page)
         if re.search(r"\b(i|we)\b.{0,40}\b(agree|certify|acknowledge|consent|accept|understand|confirm|declare|authori[sz]e|have read)\b|\b(terms|privacy|conditions|declaration|consent|certif)", label, re.I):
+            return True
+        if known_skill(self.profile, label):
             return True
         text = ((self.profile.get("resume_text") or "") + " " + json.dumps(self.profile.get("experience") or []) + " " + str(self.profile.get("job_preferences", {}).get("relevant_experience", ""))).lower()
         if not text.strip():

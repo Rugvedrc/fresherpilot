@@ -62,7 +62,7 @@ def facts() -> dict[str, Any]:
     out["education"] = [{k: e.get(k) for k in ("degree", "field", "institution", "start_year", "end_year", "cgpa", "percentage")} for e in p.get("education") or []]
     out["experience"] = [{k: e.get(k) for k in ("employer", "title", "start", "end", "current")} for e in p.get("experience") or []]
     sk = p.get("skills") or {}
-    out["skills"] = [i for r in (sk.get("rows") or []) for i in r.get("items", [])] if isinstance(sk, dict) else sk
+    out["skills"] = [i for r in (sk.get("rows") or []) for i in r.get("items", [])] + list(sk.get("form_only") or []) if isinstance(sk, dict) else sk
     return out
 
 

@@ -21,7 +21,7 @@ from typing import Any
 from fresherpilot.apply import me as me_file
 from fresherpilot.apply import resume_builder as rb
 
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 JD_CHARS = 5000
 _lock = threading.Lock()
 
@@ -102,7 +102,7 @@ Choose the resume CONTENT for this job (the layout is fixed). An ATS scores keyw
 RULES (code checks every one; anything that breaks them is thrown away):
 - Facts only from the file. Never invent a tool, number, employer, duty or result.
 - A number may appear only inside its [[locked phrase]] copied exactly (e.g. "~1 hour per model to ~5 seconds for multiple models"; never "per model").
-- In a bullet, tools/names may only be ones that bullet's own role/project already mentions (near skills go in the skills
+- Every bullet rewords exactly ONE original (its number in "from"); never merge two. Tools/names in it only if that original bullet names them (near skills go in the skills
   rows, headline terms or summary, never into a bullet: a bullet says what was USED there). Reword toward the job's language otherwise.
 - Each bullet ONE line: <= 115 characters. Start with a strong verb. 1-3 **bold** phrases (the ones this job cares about).
 - summary: <= 2 lines (<= 260 characters), start with the role and "(B.E. IT, 2026)", lead with what the job needs most, 2-5 **bold** phrases.
@@ -113,8 +113,23 @@ RULES (code checks every one; anything that breaks them is thrown away):
 - projects: the {lim.get('projects', [2, 4])[0]}-{lim.get('projects', [2, 4])[1]} most relevant project ids in order, each with 1-3 bullets like above.
 - achievements: 2-4 ids, most relevant first.
 - matched: up to 12 job requirements the resume shows. missing: up to 8 important job requirements the file does NOT support (honest).
+Never list in missing anything from the file. The summary must fit THIS job (a backend / full stack / devops / data job does not open with Generative AI).
 JSON only: {{"role":"","terms":[],"summary":"","skills":[{{"label":"","items":[]}}],"experience":{{"e1a":[{{"from":0,"text":""}}]}},
 "projects":[{{"id":"","bullets":[{{"from":0,"text":""}}]}}],"achievements":[],"matched":[],"missing":[]}}"""
+
+
+def _really_missing(d: dict[str, Any], items: Any) -> list[str]:
+    """The AI's "missing" list without things the owner has (it listed "Prompt engineering", "Large Language Models (LLMs)")."""
+    f = rb.Facts(d)
+    have = {rb._sq(x) for x in list(f.skills.values()) + list(d["skills"].get("form_only") or [])}
+    have |= {x[:-2] for x in have if x.endswith("js") and len(x) > 4}
+    out = []
+    for x in items if isinstance(items, list) else []:
+        x = str(x)
+        forms = [x, re.sub(r"\(.*?\)", "", x), *re.findall(r"\((.*?)\)", x)]
+        if not any(rb._sq(v) in have for v in forms):
+            out.append(x)
+    return out[:8]
 
 
 def _ask(prompt: str) -> dict[str, Any]:
@@ -145,7 +160,7 @@ def tailor(job: dict[str, Any], uid: str = "", fresh: bool = False) -> dict[str,
         if not choice:
             raise RuntimeError("no AI answer (all keys busy?)")
         params = {k: choice.get(k) for k in ("role", "terms", "summary", "skills", "experience", "projects", "achievements")}
-        params.update(company=job.get("company") or job.get("employer") or "", job_title=job.get("title") or "", uid=uid)
+        params.update(company=job.get("company") or job.get("employer") or "", job_title=job.get("title") or "", uid=uid, jd=_jd(job))
         why = next((w for w in rb.clean(params, d)[1] if w.startswith("summary refused")), "")
         if why and params.get("summary"):   # one repair try, told exactly what was refused
             again = _ask(f"""This resume summary was refused by a fact check: {params['summary']}
@@ -163,7 +178,7 @@ No self-praise words (expert, proven, passionate). JSON: {{"summary": ""}}""")
             "skills_added": sorted({i for r in data["skills"] for i in r["items"]} - {i for r in d["skills"]["rows"] for i in r["items"]}),
             "projects": [p["id"] for p in data["projects"]],
             "matched": [str(x) for x in (choice.get("matched") or [])][:12],
-            "missing": [str(x) for x in (choice.get("missing") or [])][:8], "warnings": built["warnings"],
+            "missing": _really_missing(d, choice.get("missing")), "warnings": built["warnings"],
             "file_name": built["file_name"]}
     meta.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"pdf": Path(built["path"]), "info": info}

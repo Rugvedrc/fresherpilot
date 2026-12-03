@@ -142,6 +142,18 @@ def t_unknown_tech() -> None:
     cases = [("Experience in Selenium and Java ??", "text", [], "No"), ("Years of experience in Java", "text", [], "0"),
              ("Hands-on experience with Kubernetes", "text", ["Yes", "No"], "No"), ("Do you have experience in Python?", "text", [], None),
              ("Experience with LangChain", "text", [], None), ("Experience in this role?", "text", [], None), ("Experience in Selenium, Python", "text", [], None)]
+    # used but kept off the resume (me.json skills.form_only, Dec 3): never an automatic No / 0
+    for tool in ("React", "React.js", "ReactJS", "React JS", "TypeScript", "JavaScript", "JS", "HTML5", "CSS3", "Tailwind", "Bootstrap", "Frontend", "Front-end Development", "HTML, CSS and JavaScript"):
+        cases += [(f"Do you have experience in {tool}?", "radio", ["Yes", "No"], None), (f"Years of experience in {tool}", "number", [], None)]
+    cases.append(("Hands-on experience with Angular", "text", ["Yes", "No"], "No"))
+    from github_reader.applybot import answers as ab, plan as pl, engine as en
+    for s, w in (("React", True), ("ReactJS", True), ("HTML/CSS", True), ("CSS", True), ("SQL", True), ("JavaScript", True), ("React Native", False), ("Java", False), ("Angular", False)):
+        check(f"runner may tick {s!r}", ab.known_skill(p, s), w)
+    run = en.Run.__new__(en.Run)
+    run.profile = {**p, "resume_text": "Python"}
+    check("runner _supported uses it", (run._supported("TypeScript"), run._supported("Kubernetes")), (True, False))
+    check("runner facts / app facts name them", ("React.js" in pl.facts_text(p), "React.js" in ab.compact_profile(p), "also uses (not on the resume)" in a.compact_profile(p)), (True, True, True))
+    check("JD keywords: React is not 'not in the resume'", "react" in a._jd_keywords("We need React, TypeScript and Kubernetes")[1], False)
     for lab, typ, opts, want in cases:
         check(f"unknown tech: {lab!r}", a._unknown_tech_answer({"label": lab, "type": typ, "options": opts}, p), want)
 

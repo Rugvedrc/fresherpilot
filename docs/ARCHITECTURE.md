@@ -171,3 +171,8 @@ page) and merged like any other source.
 
 See also: [`DEPLOY.md`](DEPLOY.md) (self-hosting), [`TARGET_COMPANIES.md`](TARGET_COMPANIES.md) (priority companies),
 [`HISTORY.md`](HISTORY.md) (dated fix logs and measurements).
+
+## Tailored resume
+`apply/me.py` (one profile file) -> `apply/tailor.py` (AI chooses content) -> `apply/resume_builder.py` (guards, fixed template, one A4 page). A bullet
+may only reword its own source bullet; a refused text falls back to the original, a refused summary to the owner's summary for that kind of role.
+`skills.form_only` = skills the forms may claim but the resume never shows. Tests: `python -m tests.test_resume_builder`.

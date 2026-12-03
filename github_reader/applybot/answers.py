@@ -63,6 +63,32 @@ def as_app_field(f: dict[str, Any]) -> dict[str, Any]:
             "error": f.get("error") or f.get("validation") or "", "entry": f.get("entry") or 0, "section": f.get("section") or ""}
 
 
+def form_only(profile: dict[str, Any]) -> list[str]:
+    """Skills the owner uses but keeps off the resume (me.json skills.form_only): forms count them as skills he has."""
+    sk = profile.get("skills")
+    return [str(x) for x in (sk.get("form_only") or [])] if isinstance(sk, dict) else []
+
+
+def _skill_key(s: str) -> str:
+    k = re.sub(r"[^a-z0-9+#]", "", re.sub(r"\(.*?\)", "", str(s).lower()))
+    k = {"js": "javascript", "ts": "typescript", "html5": "html", "css3": "css", "tailwind": "tailwindcss"}.get(k, k)
+    return k[:-2] if k.endswith("js") and len(k) > 4 else k
+
+
+def known_skill(profile: dict[str, Any], label: str) -> bool:
+    """The label is exactly one (or a "HTML/CSS" list) of the owner's skills. Whole names only: React is not React Native."""
+    sk = profile.get("skills")
+    rows = [i for r in (sk.get("rows") or []) for i in r.get("items", [])] + list(sk.get("also_know") or []) if isinstance(sk, dict) else []
+    have = {_skill_key(x) for x in rows + form_only(profile)} - {""}
+    if _skill_key(label) in have:
+        return True
+    parts = [x for x in re.split(r"[/,&]|\band\b", label) if x.strip()]
+    return len(parts) > 1 and all(_skill_key(x) in have for x in parts)
+
+
+FORM_ONLY_LINE = "ALSO USES (working knowledge, kept off the resume): {}. These ARE skills he has: answer Yes / tick them / rate Intermediate (6-7 of 10), never No, 0 or Beginner; never call them core or expert skills."
+
+
 def compact_profile(profile: dict[str, Any]) -> str:
     p, j, e = profile["personal"], profile["job_preferences"], profile.get("education", [])
     lines = [f"Name: {p.get('full_name')}; email {p.get('email')}; phone {p.get('phone_country_code')} {p.get('phone')}; {p.get('city')}, {p.get('state')}, {p.get('country')}",
@@ -71,6 +97,8 @@ def compact_profile(profile: dict[str, Any]) -> str:
     for x in e:
         lines.append(f"Education: {x.get('degree')} {x.get('field')}, {x.get('institution')}, {x.get('end_year')}, "
                      + (f"CGPA {x.get('cgpa')}" if x.get("cgpa") else "") + (f" {x.get('percentage')}%" if x.get("percentage") else ""))
+    if form_only(profile):
+        lines.append(FORM_ONLY_LINE.format(", ".join(form_only(profile))))
     for k in ("summary", "skills", "projects", "experience", "resume_text"):
         if profile.get(k):
             lines.append(f"{k}: {json.dumps(profile[k], ensure_ascii=False)[:1500]}")

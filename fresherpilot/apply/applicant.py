@@ -356,7 +356,9 @@ For each field return {id, value, needs_review}:
   backend, problem solving, DSA) and 7 for any other skill on the resume; never below 6 for a skill the resume
   mentions; on /5 give 4; on level lists pick Advanced for the core stack, Intermediate otherwise, never
   Beginner/lowest for a skill he lists. Count project and internship use as experience with a skill. Answer
-  optional fields too when the facts allow. Skills and tools the resume does NOT mention stay honest ("No" / 0).
+  optional fields too when the facts allow. Skills and tools the resume does NOT mention stay honest ("No" / 0),
+  EXCEPT the profile line "also uses (not on the resume)": the candidate really has working knowledge of those, so answer Yes /
+  tick them / rate them Intermediate (6-7 of 10), never No, 0 or Beginner. Do not call them his core or expert skills.
 - Identity documents and licences (passport, driving licence, visa, security clearance) that are NOT in the profile:
   return "" with needs_review=true, never "Yes".
 - If the true answer is not in the profile/resume (e.g. expected salary not set, unknown personal details),
@@ -398,10 +400,12 @@ def _jd_keywords(job_context: str) -> tuple[list[str], list[str]]:
     except Exception:  # noqa: BLE001
         return [], []
     have = [skill for skill, rx in pats.items() if rx.search(job_context)]
+    sk = load_profile().get("skills") or {}
+    own = {_tech_key(x) for x in (sk.get("form_only") or [])} if isinstance(sk, dict) else set()
     lacking = []
     for term in _TECH_TERMS:
         if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", job_context, re.I) \
-                and not any(rx.search(term) for rx in pats.values()):
+                and _tech_key(term) not in own and not any(rx.search(term) for rx in pats.values()):
             lacking.append(term)
     return have[:25], lacking[:20]
 
@@ -429,6 +433,9 @@ def compact_profile(profile: dict[str, Any]) -> str:
         pass
     if skills:
         lines.append(f"skills: {skills}")
+    form_only = (profile.get("skills") or {}).get("form_only") if isinstance(profile.get("skills"), dict) else None
+    if form_only:
+        lines.append("also uses (not on the resume): " + ", ".join(form_only))
     return "\n".join(lines)
 
 
@@ -702,6 +709,13 @@ _TECH_Q = re.compile(r"(?:experience|exp\.?|worked|work(?:ing)? knowledge|knowle
                      r"(?:\w+\s+){0,2}?(?:in|with|on|of|using)\s+(.+?)\s*\??\s*\??$", re.I)
 
 
+def _tech_key(s: str) -> str:
+    """React.js = ReactJS = React, HTML5 = HTML, JS = JavaScript."""
+    k = re.sub(r"[^a-z0-9+#]", "", str(s).lower())
+    k = {"js": "javascript", "ts": "typescript", "html5": "html", "css3": "css", "tailwind": "tailwindcss"}.get(k, k)
+    return k[:-2] if k.endswith("js") and len(k) > 4 else k
+
+
 def _unknown_tech_answer(f: dict[str, Any], profile: dict[str, Any]) -> str | None:
     """'Experience in Selenium and Java?' when NONE of the named tools is in the owner's file (skills, also_know, near list): the honest
     answer is No / 0 (Nov 26: such questions went to the owner every time). Any tool he has -> None (the AI answers with his real years)."""
@@ -714,9 +728,15 @@ def _unknown_tech_answer(f: dict[str, Any], profile: dict[str, Any]) -> str | No
     sk = profile.get("skills") or {}
     known = {str(s).lower() for r in (sk.get("rows") or []) for s in r.get("items", [])} | {str(s).lower() for s in sk.get("also_know") or []}
     known |= {str(k).lower() for k in (sk.get("near") or {})}
+    form_only = [str(s) for s in sk.get("form_only") or []]   # used, kept off the resume by choice: never an automatic "No"
+    squashed = {_tech_key(k) for k in form_only}
+    if form_only and "javascript" in squashed:
+        squashed |= {"frontend", "frontenddevelopment", "frontendtechnologies", "frontendframeworks", "webdevelopment", "webtechnologies", "ui", "uidevelopment"}
     words = {w for k in known for w in re.findall(r"[a-z0-9+#.]+", k)}
     for x in items:
         lx = x.lower()
+        if _tech_key(x) in squashed:
+            return None
         if lx in known or any(w in words for w in re.findall(r"[a-z0-9+#.]+", lx)):
             return None
     opts = f.get("options") or []

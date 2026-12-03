@@ -73,7 +73,7 @@ def t_clean() -> None:
                            "skills": [{"label": "Machine Learning", "items": ["PyTorch", "TensorFlow", "Spark", "Keras"]}],
                            "projects": [{"id": "p3"}, {"id": "p9"}, {"id": "p1"}], "achievements": ["a3", "zz"]}, d)
     check("role not allowed -> default kept", data["role"], d["resume"]["default"]["role"])
-    check("terms: unknown dropped, near kept", data["terms"], ["Python", "LangChain", "RAG"])
+    check("terms: unknown dropped, near kept, topped up to 4", data["terms"], ["Python", "LangChain", "RAG", "PyTorch"])
     ml = next(r for r in data["skills"] if r["label"] == "Machine Learning")
     check("skills: row given first is shown first", data["skills"][0]["label"], "Machine Learning")
     check("skills: chosen order first, near TensorFlow kept, Spark dropped", ml["items"][:3], ["PyTorch", "TensorFlow", "Keras"])
@@ -90,6 +90,38 @@ def t_clean() -> None:
           [rb.plain(b["text"])[:22] for b in e1a["bullets"]], ["Cut ML model migration", "Automated incident han"])
     data, _ = rb.clean({"experience": {"e1a": [{"from": 1}]}}, d)
     check("experience: below the minimum 2 bullets -> topped up", len(next(e for e in data["experience"] if e["id"] == "e1a")["bullets"]), 2)
+
+
+def t_dec3() -> None:
+    """Dec 3 audit of 241 tailored resumes: one check per bug found."""
+    from fresherpilot.apply import me, tailor
+    from fresherpilot.apply import resume_builder as rb
+
+    d = me.load()
+    lines = lambda key, given: next(x for x in rb.clean({"experience": {key: given}}, d)[0]["experience"] if x["id"] == key)["bullets"]  # noqa: E731
+    got = lines("e1b", [{"from": 0, "text": "Cut structured query latency by 99.89% (73.7s to 79ms) with a semantic intent router on FastAPI."}])
+    check("tool of a sibling bullet refused", "FastAPI" in got[0]["text"], False)
+    got = lines("e1b", [{"from": 0, "text": "Cut structured query latency by 99.89% (73.7s to 79ms) with a semantic intent router using qdrant."}])
+    check("the same in lower case refused", "qdrant" in got[0]["text"], False)
+    pr = next(x for x in rb.clean({"projects": [{"id": "p1", "bullets": [{"from": 0}, {"from": 1, "text": "Implemented cosine similarity on Qdrant embeddings to score resume-JD fit."}]}]}, d)[0]["projects"] if x["id"] == "p1")
+    check("a fact is never printed twice (wrong bullet number)", sum("cosine" in rb.plain(b["text"]) for b in pr["bullets"]), 1)
+    data, _ = rb.clean({"role": "DevOps Engineer", "job_title": "DevOps Engineer", "summary": "DevOps Engineer (B.E. IT, 2026) building **Python/FastAPI** backends on AWS/Azure."}, d)
+    check("headline role = summary role", rb.plain(data["summary"]).startswith(rb._role_short(data["role"])), True)
+    check("unlisted role -> the nearest allowed one", data["role"], "Site Reliability Engineer (ML)")
+    for r in d["resume"]["roles_allowed"]:
+        s = rb.plain(rb.clean({"role": r}, d)[0]["summary"])
+        check(f"default summary starts with {r}", s.replace("AI/ML", "AI / ML").startswith(rb._role_short(r)) and ") (" not in s, True)
+    data, _ = rb.clean({"skills": [{"label": "Languages & Core CS", "items": ["Python", "Git", "SQL"]}]}, d)
+    check("a skill appears once", sum("Git" in r["items"] for r in data["skills"]), 1)
+    sk = {"skills": [{"label": "Vector Search & Retrieval", "items": ["Qdrant", "Semantic Search", "Embeddings"]}]}
+    shown = lambda jd: any("Semantic Search" in r["items"] for r in rb.clean({**sk, "jd": jd}, d)[0]["skills"])  # noqa: E731
+    check("near skill only when the job names it", (shown("Perl and Oracle scripting"), shown("Build semantic search")), (False, True))
+    check("headline has at least 4 skills", len(rb.clean({"terms": ["Python"]}, d)[0]["terms"]) >= 4, True)
+    data, _ = rb.clean({"terms": ["React.js", "Python"], "summary": "Full Stack Developer (B.E. IT, 2026) building React.js apps with TypeScript.",
+                        "skills": [{"label": "Languages & Core CS", "items": ["Python", "React.js", "TypeScript"]}]}, d)
+    import re
+    check("form-only skills never reach the resume", re.search("React|TypeScript|Tailwind|Bootstrap", json.dumps({k: v for k, v in data.items() if k != "_defaults"})), None)
+    check("missing list leaves out what you have", tailor._really_missing(d, ["Prompt engineering", "Large Language Models (LLMs)", "React", "Perl"]), ["Perl"])
 
 
 def t_render() -> None:
@@ -120,6 +152,10 @@ def t_render() -> None:
     info = rb.build({"experience": {"e1a": [{"from": 0, "text": long_text.strip() + "."}, {"from": 1}]}}, out=tmp / "long.pdf")
     check("overflow: a 2-line bullet is not on the page", "platform Automated" not in fitz.open(str(tmp / "long.pdf"))[0].get_text().replace("\n", " "), True)
     check("overflow: one page", info["pages"], 1)
+    info = rb.build({"role": "Site Reliability Engineer (ML)", "experience": {"e1a": [{"from": 0}]}, "projects": [{"id": "p1", "bullets": [{"from": 0}]}], "achievements": ["a1"]}, out=tmp / "sre.pdf")
+    pg = fitz.open(str(tmp / "sre.pdf"))[0]
+    check("summary: 2 lines with a long role", len([x for x in pg.get_text().split("SKILLS")[0].split("PROFILE")[-1].split("\n") if x.strip()]), 2)
+    check("no large empty bottom", pg.rect.height - max(b[3] for b in pg.get_text("blocks")) < 140, True)
     many = ["Python", "SQL", "MySQL", "SQLite", "Data Structures & Algorithms", "OOP", "Object-Oriented Programming", "PostgreSQL",
             "Pandas", "NumPy", "Jupyter Notebook", "Matplotlib"]
     info = rb.build({"skills": [{"label": "Languages & Core CS", "items": many}]}, out=tmp / "row.pdf")
@@ -179,6 +215,7 @@ def t_live() -> None:
 if __name__ == "__main__":
     t_guards()
     t_clean()
+    t_dec3()
     t_central_file()
     t_render()
     if "--live" in sys.argv:

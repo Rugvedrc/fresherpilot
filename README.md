@@ -87,6 +87,13 @@ A job that passes the AI check reaches Telegram within about a minute of being r
 - **Browser extension (MV3).** Autofills application forms (shadow DOM, custom dropdowns, LinkedIn Easy Apply dialogs)
   and runs supervised **auto-apply** with per-board playbooks for LinkedIn, Naukri, Indeed, Wellfound and Internshala.
   Written answers use job-description keywords your resume supports, never ones it doesn't.
+- **Tailored resume per job** (Settings > Tailored resume). The AI picks and rewords content from one profile file
+  (`users/<id>/me.json`); the layout is fixed and always one page. Code checks every line: each bullet rewords one original
+  bullet with only the tools and numbers that bullet states, no fact or skill appears twice, related ("near") skills are
+  added only when the post names them, and the headline and profile always name the same role. Anything that fails keeps
+  your own wording.
+- **Skills for forms only.** List skills you use but don't want on the resume in `skills.form_only` of `me.json`:
+  application forms count them as skills you have (never an automatic "No"), the resume never shows them.
 - **Company-portal runner** (`apply/site_apply.py` + `github_reader/applybot/`). Opens a real Chrome window on a
   company careers portal (Greenhouse, Lever, Ashby, Workday, Taleo ...), creates or reuses the account, reads the
   verification code from Gmail, and lets the AI plan each page (fill / tick / upload / click), with guard rails and a
