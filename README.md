@@ -1,4 +1,9 @@
-# FresherPilot
+# FresherPilot: AI Job Search Copilot for Indian Fresher Developers
+
+<!-- overview -->
+**FresherPilot is an open-source AI job alert bot and auto-apply assistant.** It finds new 0-year software developer jobs in India, filters them with an LLM and sends matches to Telegram within minutes. Python, FastAPI, Cloudflare Workers and a Chrome extension; designed for free tiers.
+
+<!-- /overview -->
 
 **An AI job-search copilot for Indian fresher developers.** It watches LinkedIn, Naukri, Indeed, Internshala,
 Wellfound, Telegram job channels and company career pages around the clock, uses an LLM to keep only the
@@ -405,3 +410,27 @@ requests and back off when rate-limited. CAPTCHAs are never bypassed.
 ## License
 
 [MIT](LICENSE)
+
+## FAQ
+
+### What is FresherPilot?
+
+An open-source job-search tool for fresh graduates in India that monitors job boards, rejects roles that need experience, and alerts you on Telegram.
+
+### Which job boards does it monitor?
+
+LinkedIn, Naukri, Indeed, Internshala, Wellfound, Telegram job channels and company career pages on Greenhouse, Lever, Ashby and SmartRecruiters.
+
+### Is it free?
+
+The code is MIT-licensed and the system is designed for free tiers. See [Costs and limits](#costs-and-limits).
+
+### Does it apply to jobs automatically?
+
+It offers reviewed autofill and an auto-apply mode. CAPTCHAs are never bypassed, and some job sites prohibit automated applications. Read the [Disclaimer](#disclaimer) first.
+
+## Author
+
+Built by **[Rugved Rajesh Chandekar](https://rugved.me/)** ([@Rugvedrc](https://github.com/Rugvedrc)), AI/ML and backend engineer in Bengaluru, India.
+
+[Website](https://rugved.me/) · [LinkedIn](https://linkedin.com/in/rugvedchandekar) · [Google Scholar](https://scholar.google.co.in/citations?user=ujRXbHoAAAAJ&hl=en) · [ORCID](https://orcid.org/0009-0009-4584-0541)
