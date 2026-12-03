@@ -1,6 +1,6 @@
 """OTP detector fixtures (python -m tests.test_otp_detect). Wording-independent: every new wording that slipped through becomes a case."""
 import sys
-sys.path.insert(0, "github_reader")
+sys.path.insert(0, ".")
 from applybot.otp_detect import detect, is_otp  # noqa: E402
 
 POS = [  # (name, subject, body, sender, expected code)

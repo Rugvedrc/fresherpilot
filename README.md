@@ -11,23 +11,19 @@ Wellfound, Telegram job channels and company career pages around the clock, uses
 posted. A local web app shows everything, applies for you (browser extension plus a company-portal runner) and finds
 recruiters to contact.
 
-Everything runs on free tiers: Cloudflare Workers + D1, GitHub Actions, Groq and NVIDIA AI keys, and Apify's $5/month
-credit (for Naukri). **Your computer can be off:** the cloud and the GitHub reader do the reading, checking and
-alerting; the local app is for browsing, applying and outreach.
+Everything runs on free tiers: Cloudflare Workers + D1, Groq and NVIDIA AI keys, and Apify's $5/month credit (a backup for
+Naukri, LinkedIn and Indeed). **Keep the app open on a computer for full coverage:** it reads LinkedIn, Indeed and Naukri for
+free; the cloud keeps reading Telegram, Internshala, Wellfound and career pages and alerting when it is off.
 
-> 🗺️ **Visual guide:** open [`docs/system_map.html`](docs/system_map.html) in a browser for animated-style diagrams of
-> every pipeline: how jobs arrive, how the AI judges them, how alerts and button taps sync, and how applying works.
 > Longer write-up: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```
-                 ┌──────────── runs 24/7, your PC can be off ────────────┐
- LinkedIn, Indeed ──▶ GitHub Actions reader ──┐                          │
- Naukri (Apify), Telegram, Internshala,       ├──▶ Cloudflare Worker ──▶ AI check (Groq → NVIDIA)
- Wellfound, career pages ─────────────────────┘     (D1 database)            │
-                 └───────────────────────────────────────────────────────┘ ▼
-                                     Telegram alerts ◀─┬─▶ web dashboard (password)
-                                                       └─▶ local app: list, apply (extension + portal runner),
-                                                           outreach
+ LinkedIn, Indeed, Naukri ──▶ local app (while open) ──▶ AI check ──┐
+                                                                     ├──▶ Telegram alerts
+ Telegram, Internshala, Wellfound, career pages ──▶ Cloudflare       │
+ (+ Naukri, LinkedIn, Indeed on Apify credit)       Worker, 24/7 ────┘──▶ web dashboard (password)
+                                                    AI check (Groq → NVIDIA), D1 database
+                 local app: list, apply (extension + portal runner), outreach
 ```
 
 ## Contents
@@ -52,10 +48,10 @@ alerting; the local app is for browsing, applying and outreach.
 
 | Source | Read by | Every |
 |---|---|---|
-| LinkedIn | GitHub Actions reader (2 machines in parallel, 40 searches) | ~2 min |
-| Indeed | GitHub Actions reader (all roles × places) | ~3-4 min |
+| LinkedIn | local app while open (40 searches, continuous); cloud via Apify | continuous; ~3 h |
+| Indeed | local app while open (all roles × places); cloud via Apify | 10 min; 8 h |
 | Telegram job channels | Cloudflare Worker (cheap "new post?" check, full read when it changes or every 30 min) | 1 min |
-| Naukri | Cloudflare Worker, via Apify | ~4 min |
+| Naukri | local app while open (free search); cloud via Apify while there is credit | 5 min; 60 min |
 | Internshala | Cloudflare Worker | 4 min |
 | Wellfound, company career pages (Greenhouse / Lever / Ashby / SmartRecruiters, 44 companies) | Cloudflare Worker | 8 min |
 | Private "Pro" Telegram channel (optional) | browser extension reading your open Telegram Web tab | live |
@@ -94,7 +90,10 @@ A job that passes the AI check reaches Telegram within about a minute of being r
   your own wording.
 - **Skills for forms only.** List skills you use but don't want on the resume in `skills.form_only` of `me.json`:
   application forms count them as skills you have (never an automatic "No"), the resume never shows them.
-- **Company-portal runner** (`apply/site_apply.py` + `github_reader/applybot/`). Opens a real Chrome window on a
+- **Reads the whole post.** The first check gets the most informative ~1,700 characters (opening, ending, every e-mail / phone /
+  link by its shape, then the sentences a model trained on your own history ranks highest). The unread rest is read once, before
+  the decision is final, and a changed decision needs a real quote plus a second reader. Nothing is sent twice.
+- **Company-portal runner** (`apply/site_apply.py` + `applybot/`). Opens a real Chrome window on a
   company careers portal (Greenhouse, Lever, Ashby, Workday, Taleo ...), creates or reuses the account, reads the
   verification code from Gmail, and lets the AI plan each page (fill / tick / upload / click), with guard rails and a
   per-job memory. Verified portals are submitted; others are filled and left open for you.
@@ -108,8 +107,7 @@ A job that passes the AI check reaches Telegram within about a minute of being r
 ```
  SOURCES                      CLOUD (Cloudflare Worker, cron every minute)                 YOU
  ───────                      ────────────────────────────────────────────                 ───
- LinkedIn ─┐ GitHub reader ─▶ /api/ingest ─┐
- Indeed ───┘ (Actions)                      │
+ LinkedIn / Indeed (Apify) ───────────────┐
  Telegram channels ───────────────────────┤
  Naukri (Apify) ──────────────────────────┼─▶ D1 `jobs` (status new)
  Internshala / Wellfound ─────────────────┤        │
@@ -132,9 +130,8 @@ A job that passes the AI check reaches Telegram within about a minute of being r
                                           list · apply · outreach
 ```
 
-1. **Reading.** Sources are read on their own schedules (table above). The GitHub reader gets its searches and the
-   known job IDs from the Worker and posts new cards to `/api/ingest`; it pauses for nothing and skips IDs your laptop
-   already read. A new Telegram post replaces the Worker's source step for that minute.
+1. **Reading.** Sources are read on their own schedules (table above). When the cloud brings no LinkedIn or Indeed
+   jobs for 2 hours, the open app reads every board itself (`live_poller._cloud_failover`). A new Telegram post replaces the Worker's source step for that minute.
 2. **Free rules first.** Nothing reaches the AI if a free rule can decide: wrong city, board experience ≥ 1 year, senior /
    lead / manager / intern / non-dev titles, off-stack words, blocked companies, foreign locations, postings older than
    3 days, and posts that explicitly ask for ≥ 3 years with no fresher wording (34 % of jobs skip the AI this way).
@@ -199,17 +196,8 @@ Keys can also go in `.env` for the owner account; see [Environment variables](#e
    `python cloud/deploy.py`. It creates the D1 database and Worker, stores your keys as encrypted secrets, registers the
    Telegram webhook and command menu, preloads known job IDs, and writes `FP_CLOUD_URL` / `FP_CLOUD_SECRET` to `.env`.
 2. **Dashboard password:** `cd cloud && npx wrangler secret put DASH_PASSWORD`, then open `<FP_CLOUD_URL>/app`.
-3. **LinkedIn + Indeed reader** (GitHub Actions, free on public repos):
-   - Create a public repo from [`github_reader/`](github_reader/) (copy its files, including `.github/workflows`) and add
-     the repo secrets `FP_CLOUD_URL` and `FP_CLOUD_SECRET`.
-   - Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for that repo only with
-     **Actions: Read and write**, and store it in the cloud: `npx wrangler secret put GH_TOKEN`.
-   - Put the repo name in `.env` as `FP_READER_REPO=<you>/<repo>` and run `python cloud/deploy.py --config`.
-
-   The Worker starts the reader every 10 minutes; each run loops for almost 6 hours and GitHub's own 30-minute cron is
-   only a backup. No personal data lives in that repo.
-4. After changing settings, prompts or rules, always run `python cloud/deploy.py --config` so the cloud matches.
-5. **Windows deploy note:** `wrangler` sometimes crashes on exit (`UV_HANDLE_CLOSING`). Just run `npx wrangler deploy` in
+3. After changing settings, prompts or rules, always run `python cloud/deploy.py --config` so the cloud matches.
+4. **Windows deploy note:** `wrangler` sometimes crashes on exit (`UV_HANDLE_CLOSING`). Just run `npx wrangler deploy` in
    `cloud/` again.
 
 ### 4. Install the browser extension
@@ -259,7 +247,7 @@ aside and the queue goes on. Closed jobs are filtered first (a free LinkedIn gue
 Apply limit pauses LinkedIn for 14 hours.
 
 **B. Company portals**: `site_apply.py` runs `scripts/apply_site.py` per job in a real Chrome window (Playwright) using
-the engine in `github_reader/applybot/`:
+the engine in `applybot/`:
 - `snap.py` reads the page (fields, buttons, errors, dialogs, shadow DOM); `classify.py` names the page (sign-in, create
   account, OTP, job detail, form, submitted, closed, CAPTCHA...).
 - Rules are the fast path; for any form/unknown page the **AI plans a batch of actions** (`plan.py`) using your complete
@@ -286,8 +274,8 @@ host → board default).
 | Autofill rules (ATS guidance), profile, answers | `AUTOFILL_RULES` in [`apply/applicant.py`](fresherpilot/apply/applicant.py), [`apply/answerbank.py`](fresherpilot/apply/answerbank.py) |
 | Auto-apply choices (never again, blocked companies) | `users/<id>/autoapply_prefs.json` (Auto-apply page) |
 
-`LIVE_AUTO = False` (default) means the laptop reads only on demand; `True` restores always-on laptop readers
-(`scripts/keep_running.py`, `scripts/install_autostart.ps1`).
+`LIVE_AUTO = False` (default): the open app reads Naukri always and every other board when the cloud's readers stall; `True`
+reads every board all the time. `scripts/run_forever.cmd` restarts the app if it ever crashes.
 
 ## Costs and limits
 
@@ -295,12 +283,11 @@ host → board default).
 |---|---|---|
 | Groq | 200k tokens/day per model per key, 8k tokens/min | AI checks (a normal day needs ~0.6-1M tokens: use 3-4 keys) |
 | NVIDIA | per-key rate limit (~10 requests/min) | AI bursts, fallback, second look |
-| Apify | $5/month, 5 concurrent runs | Naukri (~$0.6/day at the 4-minute interval; the budget is capped daily) |
+| Apify | $5/month, 5 concurrent runs | Naukri, LinkedIn and Indeed in the cloud (budget capped daily) |
 | Cloudflare Workers + D1 | free plan: ~10 ms CPU and ≤ 45 sub-requests per run; D1 5M reads / 100k writes per day | cloud reader, AI step, alerts, dashboard |
-| GitHub Actions | unlimited on public repos | LinkedIn + Indeed reader (3 machines per run) |
 
-Design consequences: one source step per Worker minute, Telegram checked by newest post number first, LinkedIn split across
-two machines (≈ 1 request / 2.5 s per IP), D1 queries metered and indexed (`/status` shows the daily budget).
+Design consequences: one source step per Worker minute, Telegram checked by newest post number first, LinkedIn at
+≈ 1 request / 2.5 s, D1 queries metered and indexed (`/status` shows the daily budget).
 
 ## Environment variables
 
@@ -315,12 +302,11 @@ Copy [`.env.example`](.env.example) to `.env`. Keep comments on their own lines 
 | `GMAIL_APP_PASSWORD` | email outreach, application emails, verification codes |
 | `TELEGRAM_BOT_TOKEN` | your bot (alerts, buttons, commands) |
 | `FP_CLOUD_URL`, `FP_CLOUD_SECRET` | written by `deploy.py` |
-| `FP_READER_REPO` | `owner/repo` of your copy of `github_reader/` |
 | `FP_MODE` | `local` (default) or `cloud` (server deploy) |
 | `GOOGLE_CLIENT_ID`, `FP_OWNER_EMAIL`, `FP_ALLOWED_EMAILS`, `FP_SECRET_KEY`, `FP_OPERATOR_NAME`, `FP_CONTACT_EMAIL`, `FP_PASSWORD_SIGNUP` | server deploy only, see `docs/DEPLOY.md` |
 
 Cloud (Worker) secrets: `GROQ_KEYS`, `NVIDIA_KEYS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `APIFY_TOKEN`,
-`CLOUD_SECRET`, `GH_TOKEN`, `DASH_PASSWORD` (set by `deploy.py` or `wrangler secret put`).
+`CLOUD_SECRET`, `DASH_PASSWORD` (set by `deploy.py` or `wrangler secret put`).
 
 ## Testing
 
@@ -345,21 +331,20 @@ fresherpilot/
 │   ├── server.py              FastAPI app, auth, API endpoints, AI check / fetch / auto-apply state
 │   ├── core/                  users.py (accounts, encrypted keys, prefs), search_config.py (boards, rules)
 │   ├── jobs/                  free_boards.py (LinkedIn, Indeed, Internshala, Wellfound, Telegram), ats_jobs.py (career pages),
-│   │                          apify_jobs.py (Naukri, merge, cache), llm_filter.py (AI filter + decide()), live_poller.py
+│   │                          apify_jobs.py (Naukri, merge, cache), jd.py (what to read of a long post), llm_filter.py (AI filter + decide()), live_poller.py
 │   │                          (Fetch button), pro_channel.py, visited.py (dedupe keys), missed.py, dashboard.py, ranker.py
 │   ├── apply/                 onboarding.py, applicant.py (profile, autofill, apply kit), answerbank.py, autoapply.py
 │   │                          (bulk run, playbooks), route.py (easy/site), failures.py, site_apply.py (portal queue)
 │   └── outreach/              telegram_bot.py (alerts, cloud sync, mark push), contacts.py, domains.py, messages.py
 ├── cloud/                     Cloudflare Worker: src/index.js (cron, AI step, alerts, commands, API), dashboard.js (/app),
 │                              applybot.js, schema.sql (D1), deploy.py, wrangler.toml
-├── github_reader/             GitHub Actions reader (own public repo): reader.py, careers_src.py, workflows, and
-│   └── applybot/              the portal-apply engine (snap, classify, plan, brain, engine, actions, mail, otp_detect ...)
+├── applybot/                  the company-portal apply engine (snap, classify, plan, brain, engine, actions, mail, otp_detect ...)
 ├── web/                       local UI (jobs, dashboard, profile, auto-apply, outreach, settings)
 ├── extension/                 MV3 extension: content.js (fill), background.js (auto-apply), agent.js, bridge.js, tgwatch.js
 ├── scripts/                   tests, re-check, portal runner entry, health report, password tools
 ├── tests/                     classifier tests + real page fixtures
 ├── deploy/                    server setup / update scripts
-└── docs/                      ARCHITECTURE, DEPLOY, TARGET_COMPANIES, HISTORY, system_map.html
+└── docs/                      ARCHITECTURE, DEPLOY, TARGET_COMPANIES, HISTORY
 ```
 
 ## Old jobs: cold storage and how to get one back

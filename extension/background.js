@@ -1151,6 +1151,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const uid = t ? (applyingTab[t.id] || tabJob[t.id] || fpJobIn(t.url || "") || (t.openerTabId && (applyingTab[t.openerTabId] || tabJob[t.openerTabId]))) : null;
         return resumeBase64(uid || null);
       }
+      case "jf-resume-done": {
+        const t = sender.tab;
+        const uid = t ? (applyingTab[t.id] || tabJob[t.id] || (t.openerTabId && (applyingTab[t.openerTabId] || tabJob[t.openerTabId]))) : null;
+        if (uid) await report("step", uid, `Resume: ${msg.tailored ? "tailored" : "master"} resume ${msg.shown ? "attached" : "offered, not confirmed by the form"} (${msg.host})`);
+        return { ok: true };
+      }
       case "jf-fill-tab":
         return fillTab(msg.tabId, msg.overwrite);
       case "jf-status":

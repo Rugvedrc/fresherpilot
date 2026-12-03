@@ -181,7 +181,7 @@ def decide(body: dict[str, Any]) -> dict[str, Any]:
             q = mark.get("q") or res["question"] or ""
             yn = re.fullmatch(r"\s*(yes|no)\s*", label, re.I)
             if yn:   # a Yes / No answer must be the answer bank's answer to that question
-                from github_reader.applybot.choose import match_option
+                from applybot.choose import match_option
 
                 ans = bank(q)
                 if not ans or not match_option(ans, [label]):

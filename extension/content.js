@@ -560,6 +560,11 @@
     el.files = dt.files;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
+    // Evidence for the app's log: which file, and whether the form really holds / shows it a moment later
+    setTimeout(() => {
+      const shown = (el.isConnected && el.files && el.files.length > 0) || (document.body.innerText || "").includes(file.name.replace(/\.pdf$/i, ""));
+      send({ type: "jf-resume-done", tailored: !!file.tailored, shown, host: location.hostname }).catch(() => {});
+    }, 2500);
   }
 
   function mark(entry, ok, note) {

@@ -10,7 +10,6 @@ All providers return results as {"title", "url", "content"}.
 
 from __future__ import annotations
 
-import os
 import re
 import threading
 import time

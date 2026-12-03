@@ -1,4 +1,4 @@
-"""Run the company-site apply agent (github_reader/applybot `Run`) against local MOCK portals (tests/mock_portals) and check what it submitted.
+"""Run the company-site apply agent (applybot `Run`) against local MOCK portals (tests/mock_portals) and check what it submitted.
 
     python -m scripts.test_portals                 # every scenario
     python -m scripts.test_portals wd college_other native   # chosen ones
@@ -19,7 +19,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "github_reader"))
 
 
 def profile_and_resume() -> tuple[dict, str, Path]:

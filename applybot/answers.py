@@ -1,7 +1,6 @@
 """Answers for form fields: the answer bank first (no AI), then the AI only for required questions the bank does not know."""
 from __future__ import annotations
 
-import difflib
 import json
 import re
 import unicodedata

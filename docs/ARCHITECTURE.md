@@ -1,21 +1,18 @@
 # Architecture
 
-> Visual version: open [`system_map.html`](system_map.html) in a browser (pipelines, funnel, sync, apply flows).
-
-FresherPilot has four parts. Only the local app needs your computer.
+FresherPilot has three parts. Only the local app needs your computer.
 
 | Part | Runs on | Does |
 |---|---|---|
 | **Local app** (`fresherpilot/`, `web/`, `extension/`) | your PC, when you start it | full job list and dashboard, *Fetch new jobs*, apply kit, auto-apply, portal runner, contacts, outreach |
 | **Cloud** (`cloud/`) | Cloudflare Worker + D1, cron every minute | reads Telegram, Naukri (Apify), Internshala, Wellfound and career pages; AI check; Telegram alerts, buttons and commands; password dashboard at `/app` |
-| **Reader** (`github_reader/`) | GitHub Actions, 3 machines per run | reads LinkedIn (two machines, half the searches each) and Indeed nonstop, sends new jobs to the cloud |
 | **Extension** (`extension/`) | your Chrome | form autofill, board auto-apply playbooks, optional private-channel reader |
 
 ## 1. Data flow
 
 ```
-reader (LinkedIn, Indeed) ──POST /api/ingest──┐
-cloud sources (Telegram, Naukri, ...) ────────┼─▶ D1 `jobs` (status new)
+local app readers (LinkedIn, Indeed, Naukri) ──▶ laptop list
+cloud sources (Telegram, Careers, Apify ...) ──┬─▶ D1 `jobs` (status new)
 extension tgwatch (private channel) ──▶ laptop ┘
                                               │
 cron, every minute: AI step ◀─────────────────┘
@@ -99,21 +96,17 @@ other private chats get a once-an-hour "not linked yet, here is how to set up yo
 | `alerts` | alert text, source, url, state (NULL / applied / seen / hidden / dup / old) |
 | `actions` | button taps, pulled by the laptop (`a` applied, `v` seen, `x` hidden) |
 | `applied` | one row per job marked applied anywhere, with its real time, title and company: counted by `/dashboard` |
-| `state` | key-value: source timestamps, `gh_read`, `d1_use`, `alerts_off`, `apply_dry`, ... |
+| `state` | key-value: source timestamps, `d1_use`, `alerts_off`, ... |
 | `ai_usage` | AI tokens per day / provider / model / key / step |
-| `apply_queue`, `apply_otp` | legacy cloud-runner queue; the Worker still relays Telegram verification codes |
+| `apply_otp` | verification codes asked for by the laptop's portal runner and answered on Telegram |
 
 Daily free limits are metered (`metered(env.DB)`): > 60 % of a limit raises one Telegram warning a day.
 
-## 6. GitHub reader (`github_reader/`)
+## 6. LinkedIn and Indeed
 
-The Worker dispatches the workflow every 10 minutes; its concurrency keeps one run + one waiting, so reading never stops
-(`*/30` cron is only a backup). One run = 3 machines (`FP_SHARD`): `li0` / `li1` each read half of the 40 LinkedIn searches
-(separate IPs, a full round every ~2 min), `indeed` reads Indeed back to back (~3-4 min). Each loops ~340 minutes. Config, known
-IDs and title rules come from the Worker (`/api/reader`, `/api/titles`) and new jobs go back through `/api/ingest`. LinkedIn
-uses the guest search with a 2.5 s pace and 429 backoff; known IDs and excluded titles are never opened; it reads the window
-since the last read (+ 10 minutes). The laptop's heartbeat sends the IDs it already has so the reader skips them. Read times are
-stored in `gh_read` for `/status`.
+Read by the open local app (`live_poller`: guest search at 2.5 s a request, python-jobspy). `stalled_boards()` asks the cloud whether it
+brought a job of these boards in the last 2 hours; if not, the laptop's readers start by themselves. The GitHub Actions reader was
+removed (Dec 3 2026) after GitHub blocked it: no scraping in GitHub Actions.
 
 ## 7. Local app
 
@@ -143,7 +136,7 @@ from the profile). Jobs needing you are parked; per-job limit 8 minutes; Stop an
 page. Special instructions: email-your-CV posts are sent from Gmail (guards against placeholder subjects and non-CV
 addresses); Google Forms are filled and wait for you.
 
-### B. Company-portal runner (`site_apply.py` → `scripts/apply_site.py` → `github_reader/applybot/`)
+### B. Company-portal runner (`site_apply.py` → `scripts/apply_site.py` → `applybot/`)
 Per job a real Chrome window (Playwright). `snap.py` → `classify.py` → rules for known states; for forms / unknown pages `plan.py`
 asks the AI for a batch of actions with complete facts + portal memory (`brain.py`, `users/<id>/site_memory/<uid>.json`),
 validated by `plan.check_plan`. `engine.py` handles accounts (per-portal derived password), OTP / verification links (Gmail
@@ -176,3 +169,9 @@ See also: [`DEPLOY.md`](DEPLOY.md) (self-hosting), [`TARGET_COMPANIES.md`](TARGE
 `apply/me.py` (one profile file) -> `apply/tailor.py` (AI chooses content) -> `apply/resume_builder.py` (guards, fixed template, one A4 page). A bullet
 may only reword its own source bullet; a refused text falls back to the original, a refused summary to the owner's summary for that kind of role.
 `skills.form_only` = skills the forms may claim but the resume never shows. Tests: `python -m tests.test_resume_builder`.
+
+## Reading long posts
+`jobs/jd.py` (Worker mirror `cloud/src/jd.js`, same `jd_weights.json`, trained by `python -m scripts.train_jd`): `split(text, limit)` -> first part + rest.
+The model only ranks; a sentence is dropped only as proven boilerplate (word for word in 4+ roles of one company AND nothing like a candidate rule).
+`llm_filter._read_rest` reads the rest (NVIDIA first), `merge_rest` needs a quote that is in the text, `_confirm_rest` / `_confirm_wordy` need a second
+reader for every changed decision. Approved posts are read whole for application instructions (`send_cv_to`). Tests: `python -m tests.test_jd`.

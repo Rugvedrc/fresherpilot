@@ -311,6 +311,9 @@ def _instruction_plan(job: dict[str, Any]) -> dict[str, Any]:
     emails = [e.strip().lower() for e in ins.get("emails") or [] if e and e.strip().lower() in low
               and messages._email_ok(e.strip().lower()) and not _NOT_FOR_CVS.search(e.split("@")[0])
               and _ASKS_FOR_CV.search(low[max(0, low.find(e.strip().lower()) - 160): low.find(e.strip().lower()) + 80])]
+    if "send_cv_to" in ins:   # v2: the AI read the whole post and code checked the address is in it (no wording list); unsafe inboxes still dropped
+        emails = [e for e in dict.fromkeys(x.strip().lower() for x in ins["send_cv_to"] or [])
+                  if messages._email_ok(e) and not _NOT_FOR_CVS.search(e.split("@")[0])]
     forms = []
     for u in ins.get("links") or []:
         if _FORM.search(u or ""):
@@ -323,6 +326,30 @@ def _instruction_plan(job: dict[str, Any]) -> dict[str, Any]:
     return plan
 
 
+_mail_lock = threading.Lock()
+_mailing: set[tuple[str, str]] = set()
+
+
+def _claim_mail(job: dict[str, Any], emails: list[str]) -> list[str]:
+    """The addresses this job may still be mailed to: each address once per job and once per role (other-board copies), also while an earlier
+    run is still writing its email (Dec 2: hr@brandmonk.biz got two, 25 s apart: the second run started before the first was logged)."""
+    from fresherpilot.outreach import messages
+
+    role = re.sub(r"[^a-z0-9]+", " ", str(job.get("title") or "").lower()).strip()
+    with _mail_lock:
+        sent = {(str(e.get("to") or "").lower(), k) for e in messages.log() if e.get("ok") and e.get("channel") == "email"
+                for k in (str(e.get("uid")), re.sub(r"[^a-z0-9]+", " ", str(e.get("role") or "").lower()).strip())}
+        free = [e for e in dict.fromkeys(x.lower() for x in emails) if not {(e, job["uid"]), (e, role)} & (sent | _mailing)]
+        _mailing.update((e, k) for e in free for k in (job["uid"], role))
+        return free
+
+
+def _release_mail(job: dict[str, Any], emails: list[str]) -> None:
+    role = re.sub(r"[^a-z0-9]+", " ", str(job.get("title") or "").lower()).strip()
+    with _mail_lock:
+        _mailing.difference_update((e, k) for e in emails for k in (job["uid"], role))
+
+
 def _send_application_emails(jobs: list[tuple[dict[str, Any], list[str], str]], finish: bool = False) -> None:
     """Email applications (the post said "send your CV to ..."): one tailored email per job, resume attached,
     sent from the user's Gmail with the outreach safety checks (placeholder filter, mailbox check, daily cap)."""
@@ -330,6 +357,9 @@ def _send_application_emails(jobs: list[tuple[dict[str, Any], list[str], str]], 
     from fresherpilot.outreach import messages
 
     for job, emails, subject in jobs:
+        emails = _claim_mail(job, emails)
+        if not emails:
+            continue   # already mailed, or being mailed right now
         try:
             draft = applicant.application_email(job, subject)
             if applicant.has_placeholder(draft["subject"]) or applicant.has_placeholder(draft["body"][:400]):
@@ -346,6 +376,8 @@ def _send_application_emails(jobs: list[tuple[dict[str, Any], list[str], str]], 
                 report("email_failed", job["uid"], "email not sent: " + "; ".join(str(r.get("error"))[:80] for r in results))
         except Exception as exc:  # noqa: BLE001 — one job's problem never stops the rest
             report("email_failed", job["uid"], f"email not sent: {str(exc)[:150]}")
+        finally:
+            _release_mail(job, emails)   # sent ones are in the outreach log by now
     if finish:  # nothing ran in the browser: this run ends here
         report("finished", None)
 

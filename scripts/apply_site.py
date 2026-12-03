@@ -1,5 +1,5 @@
 """Apply to ONE company-career-site job, here on this laptop (no cloud runner): a real Chrome window, the same engine the
-cloud runner uses (github_reader/applybot), local AI keys, local account list.
+cloud runner uses (applybot), local AI keys, local account list.
 
     python -m scripts.apply_site --url <apply link> --title "<title>" --company "<company>" [--uid UID] [--live]
                                  [--keep 15]
@@ -22,7 +22,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "github_reader"))
 
 
 def _load_env() -> None:

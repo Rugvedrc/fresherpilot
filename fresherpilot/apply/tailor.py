@@ -54,10 +54,17 @@ def master_path() -> Path:
     return me_file.path()
 
 
-def _jd(job: dict[str, Any]) -> str:
+def _jd_full(job: dict[str, Any]) -> str:
     from fresherpilot.jobs.ranker import strip_html
 
-    return re.sub(r"\s+", " ", strip_html(str(job.get("description") or ""))).strip()[:JD_CHARS]
+    return strip_html(str(job.get("description") or ""))
+
+
+def _jd(job: dict[str, Any]) -> str:
+    """The most informative JD_CHARS of the WHOLE post (was: its first 5000 characters)."""
+    from fresherpilot.jobs import jd
+
+    return re.sub(r"\s+", " ", jd.focus(_jd_full(job), JD_CHARS)).strip()
 
 
 def _safe(uid: str) -> str:
@@ -160,7 +167,7 @@ def tailor(job: dict[str, Any], uid: str = "", fresh: bool = False) -> dict[str,
         if not choice:
             raise RuntimeError("no AI answer (all keys busy?)")
         params = {k: choice.get(k) for k in ("role", "terms", "summary", "skills", "experience", "projects", "achievements")}
-        params.update(company=job.get("company") or job.get("employer") or "", job_title=job.get("title") or "", uid=uid, jd=_jd(job))
+        params.update(company=job.get("company") or job.get("employer") or "", job_title=job.get("title") or "", uid=uid, jd=_jd_full(job))
         why = next((w for w in rb.clean(params, d)[1] if w.startswith("summary refused")), "")
         if why and params.get("summary"):   # one repair try, told exactly what was refused
             again = _ask(f"""This resume summary was refused by a fact check: {params['summary']}

@@ -110,7 +110,7 @@ def to_jobs(messages: list[dict[str, Any]], known: set[str] | None = None) -> li
             jobs.append({
                 "id": jid, "source": "Telegram", **fields, "url": url,
                 "posted": now.isoformat(), "posted_days": 0, "posted_within_min": 5, "skills": [],
-                "description": f"{text[:6000]}\n\n(Posted in Telegram channel Freshershunt Pro, message {mid})",
+                "description": f"{text[:16000]}\n\n(Posted in Telegram channel Freshershunt Pro, message {mid})",
                 "work_type": "", "apply_mode": "site", "via": "tgpro",
             })
     return jobs

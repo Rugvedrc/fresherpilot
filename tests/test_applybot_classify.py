@@ -1,7 +1,7 @@
 """Page-classifier fixtures from real captures (run: python -m tests.test_applybot_classify). Snapshots are tiny hand-made dicts
 with the text of pages seen live; every production failure that was a wrong classification becomes one more case here."""
 import sys
-sys.path.insert(0, "github_reader")
+sys.path.insert(0, ".")
 from applybot.classify import classify  # noqa: E402
 
 

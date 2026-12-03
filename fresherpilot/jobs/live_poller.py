@@ -33,7 +33,7 @@ from fresherpilot.core import users
 
 _lock = threading.Lock()
 _state: dict[str, dict[str, Any]] = {}  # uid -> poller state
-_SLOW_BOARDS = ("indeed", "internshala", "wellfound", "telegram", "careers", "naukri", "freehire")
+_SLOW_BOARDS = ("indeed", "internshala", "wellfound", "telegram", "careers", "naukri")
 _always: dict[str, dict[str, Any]] = {}  # uid -> state of the always-on free readers (cfg.ALWAYS_BOARDS)
 
 
@@ -562,18 +562,8 @@ def _naukri(s: dict[str, Any], since_h: float | None) -> list[dict[str, Any]]:
     return jobs
 
 
-def _freehire(s: dict[str, Any], since_h: float | None) -> list[dict[str, Any]]:
-    """freehire.me: India tech jobs from company career sites and boards we don't read (first read: a day)."""
-    from fresherpilot.jobs import apify_jobs, free_boards, llm_filter
-
-    hours = 24.0 if since_h is None else max(0.5, min(72.0, since_h + 0.5))
-    keep = lambda j: llm_filter.title_excluded(j["title"]) is None and apify_jobs.in_wanted_location(j)  # noqa: E731
-    known = _known(s, "Freehire") | _known(s, "Careers")
-    return free_boards.freehire(hours, known, keep=keep)
-
-
 _SLOW = {"indeed": _indeed, "internshala": _internshala, "wellfound": _wellfound, "telegram": _telegram, "careers": _careers,
-         "naukri": _naukri, "freehire": _freehire}
+         "naukri": _naukri}
 
 
 def _board_loop(s: dict[str, Any], board: str) -> None:

@@ -11,7 +11,6 @@ random pause between emails, and only real-looking addresses / Indian mobile num
 from __future__ import annotations
 
 import json
-import os
 import random
 import re
 import smtplib

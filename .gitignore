@@ -62,3 +62,7 @@ run_*.txt
 run_*.err
 logs_*.txt
 *.backup-*.json
+
+# Private working notes (kept locally)
+reports/
+research_notes/

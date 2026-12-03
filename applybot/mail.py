@@ -24,7 +24,7 @@ BAD_LINK = re.compile(r"(unsubscribe|privacy|facebook|twitter|linkedin\.com/comp
 def inbox_path():
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[1]
     d = next((p.parent for p in sorted((root / "users").glob("*/applicant_profile.json"))), root)
     return d / "otp_inbox.jsonl"
 

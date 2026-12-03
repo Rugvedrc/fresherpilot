@@ -1,5 +1,7 @@
 # Target companies: realistic fresher hiring (Nov 13 2026)
 
+> Dec 3 2026: the GitHub reader described below was removed; its per-company LinkedIn searches and direct career-site reader no longer run.
+
 Goal (owner's words): companies where a normal tier-3 fresher can apply, get a normal online test (aptitude / English /
 basic coding, not impossible), then interviews, and actually get selected. No hard FAANG-style OAs, no bulk
 auto-reject, no TCS-NQT-style mass exam as the only door.

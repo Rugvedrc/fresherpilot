@@ -40,3 +40,18 @@ Easy Apply tagging (Nov 5): approved LinkedIn jobs without `apply_mode` (old rea
   default summaries (`me.resume.summary_by_family`), `_salvage_summary`, `_grow` fills a page with room left, `_really_missing`, near skills need the JD.
 - `me.json` `skills.form_only`: used by every form path (`_unknown_tech_answer`, AI prompts, eyes, applybot `known_skill` / `_supported`), never the resume.
 - Replay of the 241 saved AI answers: 0 on every structural bug. About 80% of bullets still equal the original wording (safe, by design).
+
+## Dec 3 2026 (later): whole-post reading, one e-mail per job, upload proof
+- Why: of 424 long posts holding an e-mail / phone app / "no freshers" line, the old 2,800-char view missed at least one in 276 (upper bound).
+- Back-test on 192 jobs the owner applied to (real AI): final keep 171 vs 162 with the old code; 64 old rejects: 3 changed by the second read.
+  Tried and dropped: the model as a filter (it called 2,900 chars a post "filler"); a second read without a confirmer (5 of 6 new approvals were wrong);
+  a confirmer without the `about` question (skills read as a fresher ban). check_filter 35/45 before and after (10 off-stack cases predate the Nov 12 rule).
+- Cost: ~660 Groq tokens a checked job (old ~770) + ~520 NVIDIA (free) on long posts. Worker: <= 5 long posts a run (CPU), memoised split.
+- `findReusable` compares the post's ending too; descriptions are stored up to 16,000 chars (were 8,000). E-mails: `_claim_mail` (one per address + job / role,
+  also while another run is writing). Extension 1.28.2 logs whether a form kept the resume (`Resume: tailored resume attached (host)`).
+
+## Dec 3 2026 (evening): discarded pipelines removed
+- Removed: GitHub reader (reader.py, careers_src.py, workflows; Worker `/api/reader*`, `/api/titles`, `/api/ingest`, dispatch), GitHub-hosted apply runner and cloud
+  apply queue, Telegram -> Claude link (Worker part), freehire, the old watchdog (keep_running, install_autostart, stop.ps1), `_condense` / keyword snippets,
+  one-off scripts. Copies: `backup/removed_2026-12-03/` and `backup/before_cleanup_2026-12-03/` (whole source). D1 tables were not touched.
+- `github_reader/applybot/` is now the top-level package `applybot/` (import it as `applybot`). Kept on purpose: `LIVE_AUTO`, `_start_readers` (failover), `run_forever.cmd`, server deploy.

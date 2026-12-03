@@ -43,7 +43,7 @@ NVIDIA_TIMEOUT = 60  # a model that doesn't answer in this long is skipped for N
 NVIDIA_SKIP_FOR = 10 * 60
 PROMPT_VERSION = os.getenv("JF_PROMPT_VERSION") or "v7-facts"  # bump when the meaning of the prompt changes (env override = tests)
 BATCH_SIZE = 10  # jobs per AI call: the instructions are shared by all of them
-JD_CHARS = 2800
+JD_CHARS = 1700   # the first check's part of a long post (jobs/jd.py); the rest is read by _read_rest before the decision is final
 
 # ---------------------------------------------------------------- your preferences
 
@@ -63,7 +63,7 @@ SYSTEM_PROMPT = """Extract facts from job listings literally; don't guess. Used 
 Per job:
 emp: ft|intern|intern_ft|contract|part|freelance|unclear
  intern/intern_ft = the ROLE is an internship/apprenticeship/stipend/unpaid training ("6-month internship then full-time", "PPO"). Only if the post says intern, internship, apprentice, stipend or unpaid; Trainee/Graduate Engineer Trainee/"for new graduates" alone = ft ("Engineer (Trainee), 7 LPA, 0-2 years" -> ft). Asking for prior internship experience = ft.
-yrs: minimum years of experience REQUIRED (number), null if never stated. JD + platform field; lower bound of a range ("3-5"->3; "1+","1-3","min 1 year"->1; "0-2"->0; "6 months"->0.5). Several: the main/overall one ("5+ overall, 2+ in ML"->5). The candidate has ONLY a bachelor's: use its requirement, never MS/PhD ("BS and 5-8 / MS and 3-6 / PhD and 0-3" -> 5). Ignore company age, "preferred/nice to have", "up to N". Naukri's field often defaults to 0: a higher JD minimum wins.
+yrs: minimum years of experience REQUIRED (number), null if never stated. JD + platform field; lower bound of a range ("3-5"->3; "1+","1-3","min 1 year"->1; "0-2"->0; "6 months"->0.5). Several: the main/overall one ("5+ overall, 2+ in ML"->5). The candidate has ONLY a bachelor's: use its requirement, never MS/PhD ("BS and 5-8 / MS and 3-6 / PhD and 0-3" -> 5). Ignore company age, "preferred/nice to have", "up to N". Naukri's field often defaults to 0: a higher JD minimum wins. No number, but the post plainly says beginners / new graduates are not accepted or that having worked in a company before is a must (any wording) -> 1, and quote it in ev; "experience with X", "hands-on", "proven skills" alone -> null.
 fresh: true if the post says freshers / new grads / 0 years / no experience needed / entry-level can apply, in ANY wording, OR says skills, projects, portfolio or internships can replace the listed experience (even when it lists e.g. 3-5 years). false if it says freshers need not apply or never mentions it.
 pg: true ONLY if the post REQUIRES a master's/PhD (M.Tech/MS/MSc/MBA/M.E./PhD "required", "must have"; "Master's or PhD" with no bachelor's option). false if preferred / "or equivalent" / bachelor's enough / not mentioned.
 sen (title/level words ONLY, never years): entry|mid|senior|lead|unclear
@@ -121,19 +121,6 @@ def _expand_facts(r: dict[str, Any]) -> dict[str, Any]:
         "reason": r.get("why") or "",
     }
 
-
-# When a JD is too long, text around these is kept first (years of experience, internship, contract...).
-_PRIORITY_TERMS = re.compile(
-    r"\d+\s*\+?\s*(?:-|–|to)?\s*\d*\s*\+?\s*(?:years?|yrs)|intern|stipend|unpaid|fresher|apprentice|"
-    r"contract|part[\s-]?time|freelance|employment type|job type",
-    re.I,
-)
-# ...then text around these.
-_KEY_TERMS = re.compile(
-    r"years?|yrs|experience|fresher|graduate|batch|intern|stipend|unpaid|duration|contract|part[\s-]?time|"
-    r"full[\s-]?time|freelance|employment|job type|shift|voice process|calls?|senior|level",
-    re.I,
-)
 
 _lock = threading.Lock()
 _cache: dict[str, dict[str, Any]] | None = None
@@ -427,37 +414,13 @@ def cached_verdict(job: dict[str, Any]) -> dict[str, Any] | None:
         verdict.update(decision="reject", category="non_developer", reason=fit.get("reason") or verdict.get("reason"))
     elif fit["fit"] not in ALLOWED_FIT:
         verdict.update(decision="reject", category="off_stack")
-    instr = cache.get(instructions_key(job))
+    instr = cache.get(instructions_key(job)) or cache.get("instr::instr-v1::" + job_key(job))
     if instr and instr.get("has_instructions"):
-        verdict["apply_instructions"] = {k: instr.get(k) for k in ("summary", "links", "emails", "subject_line")}
+        verdict["apply_instructions"] = {k: instr.get(k) for k in ("summary", "links", "emails", "subject_line", "send_cv_to") if k in instr}
     return verdict
 
 
 # ---------------------------------------------------------------- prompt building
-
-def _condense(text: str, limit: int = JD_CHARS) -> str:
-    """Shorten a JD but always keep the text around experience/employment words."""
-    text = re.sub(r"[ \t]+", " ", text or "").strip()
-    if len(text) <= limit:
-        return text
-    head_len = limit // 4
-    budget = limit - head_len
-    # Small windows around each match; experience/employment facts are picked first.
-    windows = [(m.start(), m.end(), 0) for m in _PRIORITY_TERMS.finditer(text, head_len)]
-    windows += [(m.start(), m.end(), 1) for m in _KEY_TERMS.finditer(text, head_len)]
-    chosen: list[tuple[int, int]] = []
-    used = 0
-    for start, end, _rank in sorted(windows, key=lambda w: (w[2], w[0])):
-        s, e = max(head_len, start - 140), min(len(text), end + 140)
-        if any(s < ce and e > cs for cs, ce in chosen):  # overlaps a window already chosen
-            continue
-        if used + (e - s) + 3 > budget:
-            continue  # too big for what's left; smaller windows may still fit
-        chosen.append((s, e))
-        used += e - s + 3
-    out = text[:head_len] + "".join(" … " + text[s:e] for s, e in sorted(chosen))
-    return re.sub(r"\s*\n\s*", " / ", out)
-
 
 def _job_block(n: int, job: dict[str, Any]) -> str:
     meta = {
@@ -469,7 +432,9 @@ def _job_block(n: int, job: dict[str, Any]) -> str:
         "pay": job.get("salary"),
     }
     meta_text = "; ".join(f"{k}: {v}" for k, v in meta.items() if v and v not in ("Not disclosed", "Not specified"))
-    return f"#{n} {meta_text}\n{_condense(job.get('description') or '') or '(no description)'}"
+    from fresherpilot.jobs import jd
+
+    return f"#{n} {meta_text}\n{jd.split(job.get('description') or '', JD_CHARS)[0] or '(no description)'}"
 
 
 # ---------------------------------------------------------------- Groq call
@@ -1082,11 +1047,209 @@ def judge_jobs(
             results: list[dict[str, Any] | None] = _judge_split(client, batch, errors)
         except DailyLimitReached:
             raise
+        results = _read_rest(client, batch, _confirm_wordy(client, batch, results))
         _update_cache(add={job_key(job): facts for job, facts in zip(batch, results) if facts})
         done += len(batch)
         if progress:
             progress(done, total)
     return errors
+
+
+# ---------------------------------------------------------------- the rest of a long post (Dec 3)
+#
+# The first check reads the most informative ~1700 characters. Everything else that is not proven boilerplate is read here, ONCE, before the
+# decision is final (both ways: a hidden "not for graduates" and a hidden "graduates welcome"). Only the unread text is sent, NVIDIA first
+# (unlimited), and an answer counts only with a quote that really is in the post.
+
+REST_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["results"], "properties": {"results": {"type": "array", "items": {
+    "type": "object", "additionalProperties": False, "required": ["n", "fresh", "yrs", "emp", "sen", "pg", "ev"], "properties": {
+        "n": {"type": "integer"}, "fresh": {"type": "string", "enum": ["yes", "no", "silent"]}, "yrs": {"type": ["number", "null"]},
+        "emp": {"type": "string", "enum": ["ft", "pt", "con", "int", "int_ft", "silent"]},
+        "sen": {"type": "string", "enum": ["entry", "mid", "senior", "silent"]},
+        "pg": {"type": "boolean"}, "ev": {"type": "string"}}}}}}
+REST_PROMPT = """Each job below was already judged from part of its post. You get only the sentences that were NOT read yet. Say what THEY state about who may apply, in any wording.
+fresh: "yes" = people with no work experience / new graduates are accepted for this job; "no" = they are ruled out; "silent" = these sentences say neither (the usual answer).
+yrs: the minimum years of work experience REQUIRED of the candidate (0 if none needed), null if not stated. Not years about the company, its team, its customers or a "preferred" extra.
+emp: employment type of THIS job if stated (ft full time, pt part time, con contract/freelance, int internship only, int_ft internship then job), else silent. Other programmes the company runs do not count.
+sen: level of THIS job if plainly stated, else silent. pg: true only if a Master's/PhD is mandatory.
+ev: copy the one sentence that decides it, exactly, word for word; "" when everything is silent.
+"Experience with X", "hands-on", "proven", "strong knowledge", having built or delivered things = silent: they are skills, not a rule that beginners are out.
+Company descriptions, benefits, duties and skills without a rule about the candidate = silent. JSON {"results":[...]}, one per job."""
+_REST_EMP = {"ft": "full_time", "pt": "part_time", "con": "contract", "int": "internship", "int_ft": "internship_then_full_time"}
+_BEST_CASE = {"employment_type": "full_time", "min_years_required": 0, "freshers_welcome": True, "seniority": "entry", "needs_postgrad": False,
+              "experience_evidence": "freshers welcome"}
+
+
+CONFIRM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["results"], "properties": {"results": {"type": "array", "items": {
+    "type": "object", "additionalProperties": False, "required": ["n", "about", "says"], "properties": {"n": {"type": "integer"},
+    "about": {"type": "string", "enum": ["career_status", "employment_history", "years", "employment_type", "education", "job_level", "skill_or_work_done", "other"]},
+    "says": {"type": "string", "enum": ["accepts_no_experience", "rules_out_no_experience", "years_required", "not_full_time", "internship", "postgrad_required", "senior_level", "none"]}}}}}}
+CONFIRM_PROMPT = """Each line is one sentence from a job post. Using that sentence ALONE, what does it state outright about who may apply or the kind of employment?
+First decide `about`: career_status = whether graduates / beginners / people without a job history are wanted or not; employment_history = having been employed at a company (or being employed now) as a condition; years = a number of years required; employment_type; education; job_level; skill_or_work_done = what the person can do, knows, has experience with, has built, run, seen or delivered; other = anything else (company, duties, culture, general remarks). Then `says` (rules_out_no_experience only fits about = career_status or employment_history):
+accepts_no_experience: it plainly says people without work experience / new graduates may apply (any wording). rules_out_no_experience: it says outright that graduates / beginners / people without a job history are not wanted, or that having been EMPLOYED before is a condition. Asking for a skill, for experience WITH something, proven or hands-on ability, or having built / run / delivered things is NOT this (projects can show that) -> none. years_required: it requires a number of years. not_full_time: this job is contract / part time / fixed term. internship: this job is an internship. postgrad_required: a Master's/PhD is mandatory. senior_level: it names this job's level as senior or mid.
+none: anything else, or if you have to infer: diversity / "apply even if" statements, a degree, supervision or support, duties, skills, start-your-career marketing, the word junior or associate in a duty. JSON {"results":[{"n":1,"about":"other","says":"none"}]}."""
+
+
+def _confirmed(r: dict[str, Any]) -> str:
+    """The second reader's claim; a ban on beginners counts only when the sentence is about the person's career, not about a skill."""
+    if r.get("says") == "rules_out_no_experience" and r.get("about") not in ("career_status", "employment_history"):
+        return "none"
+    return str(r.get("says") or "none")
+
+
+def claims_of(facts: dict[str, Any], merged: dict[str, Any]) -> set[str]:
+    """What the quoted sentence must state for the change to count."""
+    out = set()
+    if merged.get("freshers_welcome") and not facts.get("freshers_welcome"):
+        out.add("accepts_no_experience")
+    if (merged.get("min_years_required") != facts.get("min_years_required")) or (facts.get("freshers_welcome") and not merged.get("freshers_welcome")):
+        out |= {"rules_out_no_experience", "years_required"}
+    if merged.get("employment_type") != facts.get("employment_type"):
+        out |= {"not_full_time", "internship"} if merged.get("employment_type") != "full_time" else set()
+    if merged.get("needs_postgrad") and not facts.get("needs_postgrad"):
+        out.add("postgrad_required")
+    if merged.get("seniority") in ("mid", "senior") and merged.get("seniority") != facts.get("seniority"):
+        out.add("senior_level")
+    return out
+
+
+def _confirm_rest(client, batch: list[dict[str, Any]], results: list, out: list) -> None:
+    """A change that alters the DECISION is kept only if a second reader, seeing just the quoted sentence, says the same (Dec 3 back-test: 5 of 6
+    new approvals quoted a diversity statement, a degree, "under supervision"...). Not confirmed or no answer = the first facts stand."""
+    todo = [i for i, (f, m) in enumerate(zip(results, out)) if f and m and m.get("rest") == "changed" and decide(f, batch[i]) != decide(m, batch[i])]
+    if not todo:
+        return
+    says: dict[int, str] = {}
+    try:
+        user = "\n".join(f"{k + 1}. {out[i].get('rest_quote')}" for k, i in enumerate(todo))
+        content, _ = _create(client, [{"role": "system", "content": CONFIRM_PROMPT}, {"role": "user", "content": user}], schema=CONFIRM_SCHEMA, name="rest_confirm")
+        says = {r.get("n"): _confirmed(r) for r in json.loads(content).get("results", []) if isinstance(r, dict)}
+    except DailyLimitReached:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+    for k, i in enumerate(todo):
+        if says.get(k + 1) not in claims_of(results[i], out[i]):
+            out[i] = {**results[i], "rest": "not confirmed"}
+
+
+_NUMBER = re.compile(r"[0-9]|(?<![a-z])(?:one|two|three|four|five|six|seven|eight|nine|ten)(?![a-z])", re.I)
+
+
+def _sentence(job: dict[str, Any], quote: Any) -> str:
+    """The whole sentence of the post a short quote was cut from."""
+    from fresherpilot.jobs import jd
+
+    return next((s for s in jd.segments(job.get("description") or "") if _quote_in(str(quote or ""), s)), str(quote or "-"))
+
+
+def _wordy(f: dict[str, Any] | None) -> bool:
+    """A years value whose quote holds no number: the model's reading of words, which needs the second reader."""
+    y = (f or {}).get("min_years_required")
+    return bool(f) and not f.get("prescreen") and isinstance(y, (int, float)) and y >= 1 and not _NUMBER.search(str(f.get("experience_evidence") or ""))
+
+
+def _confirm_wordy(client, batch: list[dict[str, Any]], results: list) -> list:
+    """Dec 3 back-test: "Strong programming skills in Python" became a 1-year requirement on 3 of 64 applied jobs."""
+    out = list(results)
+    todo = [i for i, f in enumerate(results) if _wordy(f)
+            and decide(f, batch[i]) != decide({**f, "min_years_required": None, "experience_evidence": ""}, batch[i])]
+    if not todo:
+        return out
+    says: dict[int, str] = {}
+    try:
+        user = "\n".join(f"{k + 1}. {_sentence(batch[i], results[i].get('experience_evidence'))}" for k, i in enumerate(todo))
+        content, _ = _create(client, [{"role": "system", "content": CONFIRM_PROMPT}, {"role": "user", "content": user}], schema=CONFIRM_SCHEMA, name="rest_confirm")
+        says = {r.get("n"): _confirmed(r) for r in json.loads(content).get("results", []) if isinstance(r, dict)}
+    except DailyLimitReached:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+    for k, i in enumerate(todo):
+        if says.get(k + 1) not in ("rules_out_no_experience", "years_required"):
+            out[i] = {**results[i], "min_years_required": None, "experience_evidence": ""}
+    return out
+
+
+def _whole(job: dict[str, Any], limit: int = 12000) -> str:
+    """The whole post (beyond 12k characters: the most informative 12k)."""
+    from fresherpilot.jobs import jd
+
+    return jd.focus(job.get("description") or "", limit)
+
+
+def _quote_in(quote: str, text: str) -> bool:
+    n = lambda s: " ".join(re.findall(r"[a-z0-9]+", str(s or "").lower()))  # noqa: E731
+    q = n(quote)
+    return len(q) >= 8 and q in n(text)
+
+
+def merge_rest(facts: dict[str, Any], r: dict[str, Any], rest: str) -> dict[str, Any]:
+    """The first facts corrected by what the unread part states; unchanged without a quote that is really there."""
+    if not _quote_in(r.get("ev") or "", rest):
+        return {**facts, "rest": "read"}
+    out = {**facts, "rest": "read"}
+    yrs = r.get("yrs")
+    if r.get("fresh") == "yes":
+        out.update(freshers_welcome=True, experience_evidence=r["ev"])
+        if out.get("seniority") not in ("entry", "unclear") and r.get("sen") in ("silent", "entry"):
+            out["seniority"] = "entry"
+    elif r.get("fresh") == "no":
+        out.update(freshers_welcome=False, experience_evidence=r["ev"])
+        out["min_years_required"] = max(x for x in (yrs, facts.get("min_years_required"), 1) if isinstance(x, (int, float)))
+    elif isinstance(yrs, (int, float)) and yrs > 0 and not facts.get("freshers_welcome") and not isinstance(facts.get("min_years_required"), (int, float)):
+        out.update(min_years_required=yrs, experience_evidence=facts.get("experience_evidence") or r["ev"])
+    if facts.get("employment_type") in ("unclear", "not_stated", "unknown", None) or r.get("emp") in ("int", "int_ft", "con", "pt"):
+        out["employment_type"] = _REST_EMP.get(r.get("emp"), facts.get("employment_type"))
+    if r.get("sen") in ("mid", "senior") and facts.get("seniority") == "unclear" and not out.get("freshers_welcome"):
+        out["seniority"] = r["sen"]
+    if r.get("pg"):
+        out["needs_postgrad"] = True
+    if out != {**facts, "rest": "read"}:
+        out["rest"] = "changed"
+        out["rest_quote"] = r["ev"][:240]
+    return out
+
+
+def needs_rest(facts: dict[str, Any], job: dict[str, Any]) -> bool:
+    """False when no sentence of the post could change the answer (title / board / role already decide it)."""
+    if not facts or facts.get("prescreen"):
+        return False
+    return decide({**facts, **_BEST_CASE}, job)[0] == "keep"
+
+
+def _read_rest(client, batch: list[dict[str, Any]], results: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
+    from fresherpilot.jobs import jd
+
+    todo = []
+    for i, (job, f) in enumerate(zip(batch, results)):
+        rest = jd.split(job.get("description") or "", JD_CHARS)[1] if f and needs_rest(f, job) else ""
+        if len(rest) >= 40:
+            todo.append((i, rest[:12000]))
+    out = list(results)
+    group: list[tuple[int, str]] = []
+    groups = []
+    for item in todo:   # small calls: at most ~9k characters each (Groq's 8k tokens a minute, when it has to help)
+        if group and sum(len(x[1]) for x in group) + len(item[1]) > 9000:
+            groups.append(group)
+            group = []
+        group.append(item)
+    for g in groups + ([group] if group else []):
+        try:
+            user = "\n\n".join(f"### n={k + 1}: {batch[i].get('title')}\nUNREAD SENTENCES: {rest}" for k, (i, rest) in enumerate(g))
+            content, _ = _create(client, [{"role": "system", "content": REST_PROMPT}, {"role": "user", "content": user}],
+                                 schema=REST_SCHEMA, name="rest_of_post", prefer="nvidia")
+            by_n = {r.get("n"): r for r in json.loads(content).get("results", []) if isinstance(r, dict)}
+            for k, (i, rest) in enumerate(g):
+                if k + 1 in by_n:
+                    out[i] = merge_rest(results[i], by_n[k + 1], rest)
+        except DailyLimitReached:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the first answer stands, marked as not fully read
+            for i, _ in g:
+                out[i] = {**results[i], "rest": "failed: " + str(exc)[:60]}
+    _confirm_rest(client, batch, results, out)
+    return out
 
 
 # ---------------------------------------------------------------- skill fit (second pass)
@@ -1241,7 +1404,7 @@ def _second_look(client, job: dict[str, Any], first: dict[str, Any]) -> dict[str
         return first
     try:
         user = "One result per job; n = job number.\n\n" + f"#1 title: {job.get('title')}; company: {job.get('company')}\n" + \
-            _condense(job.get("description") or "", 5000)
+            _whole(job)
         content, model = _create(client, [{"role": "system", "content": _fit_prompt() + "\n\n" + _SECOND_LOOK},
                                           {"role": "user", "content": user}],
                                  schema=FIT_SCHEMA, name="skill_fit_recheck", models=["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
@@ -1364,14 +1527,7 @@ def judge_intern_credit(jobs: list[dict[str, Any]]) -> dict[str, str]:
 # assessment": things a one-click Easy Apply skips. For approved jobs, text around such signals
 # is sent to the LLM, which decides if there's a real instruction and states it in one line.
 
-INSTR_VERSION = "instr-v1"
-_INSTR_SIGNAL = re.compile(
-    r"https?://|www\.|forms\.gle|docs\.google|typeform|[\w.+-]+@[\w-]+\.[\w.]+|\bsubject\b|\bform\b|"
-    r"apply (?:only )?(?:via|through|using|at|on|here|by)|send (?:your |us )?(?:updated )?(?:cv|resume|profile)|"
-    r"(?:e-?mail|mail|share) (?:your|us|the)|whatsapp|assignment|assessment|test link|coding test|mention|"
-    r"reference (?:code|id)|job (?:code|id)|careers? (?:page|site|portal)|do not apply|don't apply|walk-?in|register",
-    re.I,
-)
+INSTR_VERSION = "instr-v2"   # v2 (Dec 3): the AI reads the WHOLE approved post; v1 only looked around known words
 INSTR_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1386,8 +1542,9 @@ INSTR_SCHEMA = {
                     "links": {"type": "array", "items": {"type": "string"}},
                     "emails": {"type": "array", "items": {"type": "string"}},
                     "subject_line": {"type": "string"},
+                    "send_cv_to": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["n", "has_instructions", "summary", "links", "emails", "subject_line"],
+                "required": ["n", "has_instructions", "summary", "links", "emails", "subject_line", "send_cv_to"],
                 "additionalProperties": False,
             },
         }
@@ -1395,10 +1552,10 @@ INSTR_SCHEMA = {
     "required": ["results"],
     "additionalProperties": False,
 }
-INSTR_PROMPT = """You read excerpts of job posts and find application instructions a candidate could MISS if they only
+INSTR_PROMPT = """You read whole job posts and find application instructions a candidate could MISS if they only
 click the job board's Apply / Easy Apply button.
 
-Count as instructions: apply via a specific external link or Google Form; email the resume/CV to an address
+People word this in countless ways; judge by meaning, not by particular words. Count as instructions: apply via a specific external link or Google Form; email the resume/CV to an address
 (note any required subject line or format); mention a code word, job ID or reference in the application;
 complete an assignment / test / assessment link; apply only on the company careers site; contact on WhatsApp/phone;
 register for a walk-in or drive; send specific documents (portfolio, GitHub, cover letter) somewhere.
@@ -1408,33 +1565,34 @@ about applying, social media links, recruiter signatures with no instruction.
 
 For each job: has_instructions, summary (one imperative sentence, max 25 words, e.g. "Fill the Google Form
 below as well; Easy Apply alone isn't considered"), links and emails copied EXACTLY from the text (only ones
-that are part of the instruction), subject_line (exact required subject, else "")."""
+that are part of the instruction), subject_line (exact required subject, else ""), send_cv_to
+(the addresses a candidate is asked to write to / send a CV or profile to for THIS job, as plain name@domain.ending even if the post hides them as
+"name [at] domain [dot] ending"; never addresses for complaints, accommodation, fraud reports or general information)."""
 
 
 def instructions_key(job: dict[str, Any]) -> str:
     return "instr::" + INSTR_VERSION + "::" + job_key(job)
 
 
-def _instruction_snippets(text: str, limit: int = 2200) -> str:
-    """Only the text around signals (links, emails, "apply via"...), to keep tokens low."""
-    spans: list[list[int]] = []
-    for m in _INSTR_SIGNAL.finditer(text):
-        s, e = max(0, m.start() - 220), min(len(text), m.end() + 220)
-        if spans and s <= spans[-1][1]:
-            spans[-1][1] = e
-        else:
-            spans.append([s, e])
-    out = " … ".join(text[s:e] for s, e in spans)
-    return re.sub(r"\s+", " ", out)[:limit]
+def _plain_email(e: str) -> str:
+    e = re.sub(r"\s*[\[({<](?:at|@)[\])}>]\s*|\s+at\s+", "@", e.lower())
+    return re.sub(r"\s*[\[({<](?:dot|\.)[\])}>]\s*|\s+dot\s+", ".", e).replace(" ", "")
+
+
+def _contact_line(text: str) -> str:
+    from fresherpilot.jobs import jd
+
+    c = jd.contacts(text)
+    return "; ".join(f"{k}: {', '.join(v[:6])}" for k, v in c.items() if v) or "none"
 
 
 def _instr_batch(client, batch: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
     user = "Return one result per job, using its number as n.\n\n" + "\n\n".join(
-        f"### Job {i + 1}: {job.get('title')} at {job.get('company')} ({job.get('source')})\nExcerpts: {snip}"
+        f"### Job {i + 1}: {job.get('title')} at {job.get('company')} ({job.get('source')})\nCONTACTS found in the post: {_contact_line(snip)}\nPOST: {snip}"
         for i, (job, snip) in enumerate(batch)
     )
     content, model = _create(client, [{"role": "system", "content": INSTR_PROMPT}, {"role": "user", "content": user}],
-                             schema=INSTR_SCHEMA, name="apply_instructions")
+                             schema=INSTR_SCHEMA, name="apply_instructions", prefer="nvidia")
     by_n = {r["n"]: r for r in json.loads(content).get("results", []) if isinstance(r, dict) and "n" in r}
     out = []
     for i, (_, snip) in enumerate(batch):
@@ -1444,6 +1602,10 @@ def _instr_batch(client, batch: list[tuple[dict[str, Any], str]]) -> list[dict[s
         # Keep only links/emails that really appear in the post.
         r["links"] = [u for u in r.get("links", []) if u and u in snip]
         r["emails"] = [e for e in r.get("emails", []) if e and e.lower() in snip.lower()]
+        from fresherpilot.jobs import jd
+
+        real = {_plain_email(e) for e in jd.contacts(snip)["emails"]}
+        r["send_cv_to"] = [e.lower() for e in r.get("send_cv_to") or [] if e.lower() in real or e.lower() in snip.lower()]
         out.append({k: v for k, v in r.items() if k != "n"} | {"model": model})
     return out
 
@@ -1457,8 +1619,10 @@ def judge_instructions(jobs: list[dict[str, Any]]) -> dict[str, str]:
         key = instructions_key(job)
         if key in cache or (cached_verdict(job) or {}).get("decision") != "keep":
             continue
-        snip = _instruction_snippets(job.get("description") or "")
-        if snip:
+        if "instr::instr-v1::" + job_key(job) in cache:
+            continue   # read under v1: not paid for again (the verdict falls back to it)
+        snip = _whole(job)
+        if len(snip) >= 40:
             todo.append((job, snip))
         else:
             no_signal[key] = {"has_instructions": False, "summary": "", "links": [], "emails": [], "subject_line": ""}
@@ -1468,8 +1632,8 @@ def judge_instructions(jobs: list[dict[str, Any]]) -> dict[str, str]:
     if not todo:
         return errors
     client = _client()
-    for start in range(0, len(todo), 8):
-        batch = todo[start : start + 8]
+    for start in range(0, len(todo), 3):
+        batch = todo[start : start + 3]
         try:
             results = _instr_batch(client, batch)
         except DailyLimitReached:

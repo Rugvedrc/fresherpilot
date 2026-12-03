@@ -24,7 +24,7 @@ def check(name: str, got, want) -> None:
 
 
 def t_matcher() -> None:
-    from github_reader.applybot.choose import match_option as m
+    from applybot.choose import match_option as m
 
     refused = [("Yes", ["Pune", "Hyderabad"]), ("Karnataka", ["Kerala", "Goa", "Tamil Nadu"]),
                ("Bachelor of Engineering", ["Bachelor of Arts", "Master of Engineering", "Diploma"]), ("Male", ["Female", "Prefer not to say"]),
@@ -115,7 +115,7 @@ def t_gate() -> None:
 
 
 def t_entry_and_plan() -> None:
-    from github_reader.applybot import entry, plan
+    from applybot import entry, plan
 
     for order in (["Apply Manually", "Autofill with Resume", "Use My Last Application"], ["Autofill with Resume", "Apply Manually"],
                   ["Use My Last Application", "Apply Manually", "Upload your resume"]):
@@ -146,7 +146,7 @@ def t_unknown_tech() -> None:
     for tool in ("React", "React.js", "ReactJS", "React JS", "TypeScript", "JavaScript", "JS", "HTML5", "CSS3", "Tailwind", "Bootstrap", "Frontend", "Front-end Development", "HTML, CSS and JavaScript"):
         cases += [(f"Do you have experience in {tool}?", "radio", ["Yes", "No"], None), (f"Years of experience in {tool}", "number", [], None)]
     cases.append(("Hands-on experience with Angular", "text", ["Yes", "No"], "No"))
-    from github_reader.applybot import answers as ab, plan as pl, engine as en
+    from applybot import answers as ab, plan as pl, engine as en
     for s, w in (("React", True), ("ReactJS", True), ("HTML/CSS", True), ("CSS", True), ("SQL", True), ("JavaScript", True), ("React Native", False), ("Java", False), ("Angular", False)):
         check(f"runner may tick {s!r}", ab.known_skill(p, s), w)
     run = en.Run.__new__(en.Run)

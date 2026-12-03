@@ -200,7 +200,6 @@ TARGET_COMPANIES_LI = [
     ("Acceldata", 35604738),
     ("Cornerstone OnDemand", 19664),
 ]
-TARGET_COMPANY_EVERY_MIN = 8
 
 # Wellfound files jobs under its own role names. "AI / Machine Learning" jobs (Hyderabad, Nov 6) were only on
 # /role/l/artificial-intelligence-engineer/..., a page nobody read, because Wellfound pages came from LINKEDIN_TITLES.

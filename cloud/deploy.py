@@ -51,10 +51,6 @@ def build_config() -> dict:
         "telegram_channels": p.get("telegram_channels") or [],
         "li_searches": [list(s) for s in live_poller._li_searches()],
         "li_companies": [list(c) for c in cfg.TARGET_COMPANIES_LI],
-        "li_company_every_min": cfg.TARGET_COMPANY_EVERY_MIN,
-        # The GitHub Actions reader (github_reader/) asks for these at run time: Indeed like the laptop (all roles x places).
-        "indeed_roles": list(p.get("roles") or []),
-        "reader_repo": os.getenv("FP_READER_REPO", ""),  # <owner>/<repo> of github_reader/ (empty = not used)
         "places": live_poller._places(),
         "reject_from_years": float(p.get("reject_from_years", 1)),
         "stretch_jobs": bool(p.get("stretch_jobs")),
@@ -71,6 +67,11 @@ def build_config() -> dict:
         "on_stack_words": p.get("on_stack_words") or [],
         "facts_prompt": llm_filter.SYSTEM_PROMPT,
         "facts_schema": llm_filter.SCHEMA,
+        "jd_chars": llm_filter.JD_CHARS,
+        "rest_prompt": llm_filter.REST_PROMPT,
+        "rest_schema": llm_filter.REST_SCHEMA,
+        "confirm_prompt": llm_filter.CONFIRM_PROMPT,
+        "confirm_schema": llm_filter.CONFIRM_SCHEMA,
         "fit_prompt": llm_filter._fit_prompt(),
         "title_prompt": llm_filter._title_prompt(),
         "title_schema": llm_filter.TITLE_SCHEMA,

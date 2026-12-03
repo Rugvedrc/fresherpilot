@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "github_reader"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from applybot import choose as c  # noqa: E402
 
 PROFILE = {"education": [{"institution": "Government Engineering College, Chhatrapati Sambhajinagar", "degree": "B.E.", "field": "Information Technology"}],

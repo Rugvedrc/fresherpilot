@@ -264,7 +264,7 @@ def _confirm_mail_later(item: dict[str, Any]) -> None:
         try:
             import sys
 
-            root = str(Path(__file__).resolve().parents[2] / "github_reader")
+            root = str(Path(__file__).resolve().parents[2])
             if root not in sys.path:
                 sys.path.insert(0, root)
             from urllib.parse import urlparse
@@ -354,7 +354,7 @@ def start_mailwatch() -> bool:
         if not (pw and who):
             return False
         os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"] = who, pw
-        sys.path.insert(0, str(ROOT / "github_reader"))
+        sys.path.insert(0, str(ROOT))
         from applybot import mailwatch
 
         from fresherpilot.jobs import llm_filter

@@ -12,6 +12,7 @@
 import CONFIG from "./config.json";
 import { handleApp } from "./dashboard.js";
 import { applyRoute, applyTelegram } from "./applybot.js";
+import { split as splitJd, segments as jdSegments } from "./jd.js";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 const LAPTOP_QUIET_MS = 15 * 60 * 1000;
@@ -276,7 +277,7 @@ async function addJobs(env, jobs) {
     stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO jobs (id, source, title, company, location, experience, url, blog_url, posted,
       posted_days, description, work_type, status, category, reason, found_at, within_min, apply_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
       uidOf(j), j.source, j.title, j.company || "", j.location || "", j.experience || "", j.url || "", j.blog_url || "",
-      j.posted || "", j.posted_days ?? null, (j.description || "").slice(0, 8000), j.work_type || "",
+      j.posted || "", j.posted_days ?? null, (j.description || "").slice(0, 16000), j.work_type || "",
       rej ? "reject" : "new", rej ? rej[0] : null, rej ? `Rule: ${rej[1]}` : null, t, j.posted_within_min ?? null, j.apply_mode || null));
   }
   await env.DB.batch(stmts);
@@ -339,7 +340,7 @@ async function resolveBlog(b, url) {
     }
     const body = html.replace(/<(script|style|nav|footer|aside|header|form)[\s\S]*?<\/\1>/gi, " ");
     const paras = [...body.matchAll(/<(h2|h3|p|li|td)[^>]*>([\s\S]*?)<\/\1>/gi)].map((m) => decode(m[2])).filter(Boolean);
-    return { url: official || fallback || url, description: paras.join("\n").slice(0, 5000) };
+    return { url: official || fallback || url, description: paras.join("\n").slice(0, 12000) };
   } catch { return null; }
 }
 
@@ -713,22 +714,16 @@ async function srcWellfound(env, b) {
 const APIFY = "https://api.apify.com/v2";
 const PRICE = { naukri: 0.0004, linkedin: 0.0004, indeed: 0.0001 };
 
-const NAUKRI_EVERY_MS = 4 * 60 * 1000;  // runs start every ~4 min (Apify step every 2 min); ~$0.0015 per run, ~$0.6/day
-
 function apifyJobsDue(st, env) {
   const due = [];
   const t = now(), last = st.last || {};
-  // With the GitHub reader (GH_TOKEN) covering LinkedIn + Indeed for free, the whole Apify budget goes to Naukri,
-  // every 30 min (measured Nov 5: ~200 new jobs/day x $0.0004 + $0.001 per run = ~$0.13/day of the ~$0.155 left).
-  // Without it: Naukri hourly, LinkedIn per city every 3 h (only missed jobs), Indeed every 8 h.
-  const reader = !!env.GH_TOKEN;
+  // Naukri hourly, LinkedIn per city every 3 h (only missed jobs), Indeed every 8 h (the laptop app reads all three for free while it is open).
   for (const g of CONFIG.naukri.groups) {
     const key = `naukri:${g.name}`;
-    const every = reader ? NAUKRI_EVERY_MS : 3600 * 1000;
+    const every = 3600 * 1000;
     const runsPerDay = DAY / every;
-    if (t - (last[key] || 0) >= every) due.push({ key, share: (reader ? 0.9 : 0.35) / runsPerDay / CONFIG.naukri.groups.length, group: g });
+    if (t - (last[key] || 0) >= every) due.push({ key, share: 0.35 / runsPerDay / CONFIG.naukri.groups.length, group: g });
   }
-  if (reader) return due;
   for (const place of CONFIG.linkedin_apify.places) {  // LinkedIn = the biggest source: each city every 3 h
     const key = `li:${place}`;
     if (t - (last[key] || 0) >= 3 * 3600 * 1000) due.push({ key, share: 0.45 / 8 / CONFIG.linkedin_apify.places.length, place });
@@ -889,29 +884,10 @@ No new Naukri jobs will arrive until you top up at console.apify.com/billing or 
 
 // ---------------------------------------------------------------- AI check (Groq, your keys)
 
-function condense(text, limit = 2800) {  // llm_filter._condense
-  text = String(text || "").replace(/[ \t]+/g, " ").trim();
-  if (text.length <= limit) return text;
-  const headLen = Math.floor(limit / 4), budget = limit - headLen;
-  const pri = /\d+\s*\+?\s*(?:-|–|to)?\s*\d*\s*\+?\s*(?:years?|yrs)|intern|stipend|unpaid|fresher|apprentice|contract|part[\s-]?time|freelance|employment type|job type/gi;
-  const key = /years?|yrs|experience|fresher|graduate|batch|intern|stipend|unpaid|duration|contract|part[\s-]?time|full[\s-]?time|freelance|employment|job type|shift|voice process|calls?|senior|level/gi;
-  const wins = [];
-  for (const [re, rank] of [[pri, 0], [key, 1]]) { re.lastIndex = headLen; let m; while ((m = re.exec(text))) wins.push([m.index, m.index + m[0].length, rank]); }
-  wins.sort((a, b) => a[2] - b[2] || a[0] - b[0]);
-  const chosen = []; let used = 0;
-  for (const [s0, e0] of wins) {
-    const s = Math.max(headLen, s0 - 140), e = Math.min(text.length, e0 + 140);
-    if (chosen.some(([cs, ce]) => s < ce && e > cs) || used + (e - s) + 3 > budget) continue;
-    chosen.push([s, e]); used += e - s + 3;
-  }
-  chosen.sort((a, b) => a[0] - b[0]);
-  return (text.slice(0, headLen) + chosen.map(([s, e]) => " … " + text.slice(s, e)).join("")).replace(/\s*\n\s*/g, " / ");
-}
-
 function jobBlock(n, j) {
   const meta = { title: j.title, company: j.company, site: j.source, "exp field": j.experience, type: j.work_type || null };
   const m = Object.entries(meta).filter(([, v]) => v && v !== "Not disclosed" && v !== "Not specified").map(([k, v]) => `${k}: ${v}`).join("; ");
-  return `#${n} ${m}\n${condense(j.description) || "(no description)"}`;
+  return `#${n} ${m}\n${splitJd(j.description, CONFIG.jd_chars || 1700)[0] || "(no description)"}`;
 }
 
 // Groq key+model pairs that hit their daily limit (kept while this Worker instance lives): skipping them
@@ -964,7 +940,10 @@ async function logUsage(env, provider, model, keyNo, step, u, fail, n = 1) {
   } catch { /* logging never breaks a call */ }
 }
 
-async function groq(env, b, system, user, schema, name, allowEmpty = false, effort = "low") {
+async function groq(env, b, system, user, schema, name, allowEmpty = false, effort = "low", nvidiaFirst = false) {
+  if (nvidiaFirst && env.NVIDIA_KEYS) {
+    try { return await groq({ ...env, DB: env.DB, GROQ_KEYS: "" }, b, system, user, schema, name, allowEmpty, effort); } catch { /* NVIDIA busy: Groq below */ }
+  }
   await loadSkips(env);
   const keys = String(env.GROQ_KEYS || "").split(",").map((k) => k.trim()).filter(Boolean);
   const start = Math.floor(now() / 60000) % Math.max(1, keys.length);
@@ -1035,8 +1014,8 @@ async function groq(env, b, system, user, schema, name, allowEmpty = false, effo
 // facts calls were title|company repeats). Same idea as the laptop's _same_post: only a near-identical description
 // counts (reposts 0.97-0.99, other openings 0.04-0.50); decide() still runs on the NEW job (its location/board rules).
 function postGrams(text) {
-  const t = String(text || "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 1500);
-  const w = t.split(" "), grams = new Set();
+  const t = String(text || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const w = (t.length > 2400 ? t.slice(0, 1500) + " " + t.slice(-900) : t).split(" "), grams = new Set();   // a copy with another ENDING ("not for freshers") is another post
   for (let i = 0; i + 2 < w.length; i++) grams.add(w[i] + " " + w[i + 1] + " " + w[i + 2]);
   return { t, grams };
 }
@@ -1073,8 +1052,108 @@ async function tellBot(env, b, j, text) {
     text: `📥 <b>${esc(j.title)}</b> (${esc(j.company)}): ${text}` }); } catch { /* best effort */ }
 }
 
+// llm_filter._read_rest / merge_rest: the sentences the first check did not see, read once (NVIDIA first), counted only with a real quote.
+const REST_EMP = { ft: "full_time", pt: "part_time", con: "contract", int: "internship", int_ft: "internship_then_full_time" };
+const BEST_CASE = { employment_type: "full_time", min_years_required: 0, freshers_welcome: true, seniority: "entry", needs_postgrad: false, experience_evidence: "freshers welcome" };
+function quoteIn(q, text) {
+  const n = (s) => (String(s || "").toLowerCase().match(/[a-z0-9]+/g) || []).join(" ");
+  const a = n(q);
+  return a.length >= 8 && n(text).includes(a);
+}
+function mergeRest(f, r, rest) {
+  const out = { ...f, rest: "read" };
+  if (!quoteIn(r.ev, rest)) return out;
+  const before = JSON.stringify(out), num = (x) => typeof x === "number";
+  if (r.fresh === "yes") {
+    Object.assign(out, { freshers_welcome: true, experience_evidence: r.ev });
+    if (!["entry", "unclear"].includes(out.seniority) && ["silent", "entry"].includes(r.sen)) out.seniority = "entry";
+  } else if (r.fresh === "no") {
+    Object.assign(out, { freshers_welcome: false, experience_evidence: r.ev, min_years_required: Math.max(...[r.yrs, f.min_years_required, 1].filter(num)) });
+  } else if (num(r.yrs) && r.yrs > 0 && !f.freshers_welcome && !num(f.min_years_required)) {
+    Object.assign(out, { min_years_required: r.yrs, experience_evidence: f.experience_evidence || r.ev });
+  }
+  if (["unclear", "not_stated", "unknown", null, undefined].includes(f.employment_type) || ["int", "int_ft", "con", "pt"].includes(r.emp)) out.employment_type = REST_EMP[r.emp] || f.employment_type;
+  if (["mid", "senior"].includes(r.sen) && f.seniority === "unclear" && !out.freshers_welcome) out.seniority = r.sen;
+  if (r.pg) out.needs_postgrad = true;
+  if (JSON.stringify(out) !== before) Object.assign(out, { rest: "changed", rest_quote: r.ev.slice(0, 240) });
+  return out;
+}
+const confirmed = (r) => r.says === "rules_out_no_experience" && !["career_status", "employment_history"].includes(r.about) ? "none" : r.says || "none";
+function claimsOf(f, m) {
+  const out = new Set();
+  if (m.freshers_welcome && !f.freshers_welcome) out.add("accepts_no_experience");
+  if (m.min_years_required !== f.min_years_required || (f.freshers_welcome && !m.freshers_welcome)) { out.add("rules_out_no_experience"); out.add("years_required"); }
+  if (m.employment_type !== f.employment_type && m.employment_type !== "full_time") { out.add("not_full_time"); out.add("internship"); }
+  if (m.needs_postgrad && !f.needs_postgrad) out.add("postgrad_required");
+  if (["mid", "senior"].includes(m.seniority) && m.seniority !== f.seniority) out.add("senior_level");
+  return out;
+}
+// llm_filter._confirm_wordy: a years value quoted from words without a number needs the second reader
+async function confirmWordy(env, b, rows, verdicts) {
+  const num = /[0-9]|(?<![a-z])(?:one|two|three|four|five|six|seven|eight|nine|ten)(?![a-z])/i;
+  const plain = (f) => ({ ...f, min_years_required: null, experience_evidence: "" });
+  const todo = [...rows.keys()].filter((i) => {
+    const v = verdicts[i];
+    return v && !v.reused && typeof v.f.min_years_required === "number" && v.f.min_years_required >= 1 && !num.test(v.f.experience_evidence || "")
+      && decide(v.f, rows[i]).join() !== decide(plain(v.f), rows[i]).join();
+  });
+  if (!todo.length || b.left < 12) return;
+  let says = {};
+  try {
+    const res = await groq(env, b, CONFIG.confirm_prompt, todo.map((i, k) => `${k + 1}. ${jdSegments(rows[i].description).find((s) => quoteIn(verdicts[i].f.experience_evidence, s)) || verdicts[i].f.experience_evidence || "-"}`).join("\n"), CONFIG.confirm_schema, "rest_confirm");
+    says = Object.fromEntries(res.filter(Boolean).map((r) => [r.n, confirmed(r)]));
+  } catch { /* not confirmed */ }
+  todo.forEach((i, k) => {
+    if (["rules_out_no_experience", "years_required"].includes(says[k + 1])) return;
+    const f = plain(verdicts[i].f), [decision, category] = decide(f, rows[i]);
+    verdicts[i] = { ...verdicts[i], f, decision, category };
+  });
+}
+async function readRest(env, b, rows, verdicts) {
+  await confirmWordy(env, b, rows, verdicts);
+  const todo = [];
+  rows.forEach((j, i) => {
+    const v = verdicts[i];
+    if (!v || v.reused || decide({ ...v.f, ...BEST_CASE }, j)[0] !== "keep") return;
+    const rest = splitJd(j.description, CONFIG.jd_chars || 1700)[1];
+    if (rest.length >= 40) todo.push([i, rest.slice(0, 12000)]);
+  });
+  const groups = [], changed = [];
+  for (const it of todo) {
+    const g = groups[groups.length - 1];
+    if (g && g.reduce((n, x) => n + x[1].length, 0) + it[1].length <= 9000) g.push(it); else groups.push([it]);
+  }
+  await Promise.all(groups.map(async (g) => {
+    if (b.left < 14) return;   // fit check and alerts come first; the laptop / next tick is not blocked
+    try {
+      const res = await groq(env, b, CONFIG.rest_prompt, g.map(([i, rest], k) => `### n=${k + 1}: ${rows[i].title}\nUNREAD SENTENCES: ${rest}`).join("\n\n"),
+                             CONFIG.rest_schema, "rest_of_post", false, "low", true);
+      g.forEach(([i, rest], k) => {
+        const r = res.find((x) => x && x.n === k + 1);
+        if (!r) return;
+        changed.push([i, mergeRest(verdicts[i].f, r, rest)]);
+      });
+    } catch { /* the first answer stands */ }
+  }));
+  // llm_filter._confirm_rest: a change of decision needs a second reader who sees only the quoted sentence
+  const flips = changed.filter(([i, m]) => m.rest === "changed" && decide(m, rows[i]).join() !== decide(verdicts[i].f, rows[i]).join());
+  let says = {};
+  if (flips.length && b.left >= 12) try {
+    const res = await groq(env, b, CONFIG.confirm_prompt, flips.map(([, m], k) => `${k + 1}. ${m.rest_quote}`).join("\n"), CONFIG.confirm_schema, "rest_confirm");
+    says = Object.fromEntries(res.filter(Boolean).map((r) => [r.n, confirmed(r)]));
+  } catch { /* not confirmed: the first facts stand */ }
+  for (const [i, m] of changed) {
+    const k = flips.findIndex(([x]) => x === i);
+    const f = k >= 0 && !claimsOf(verdicts[i].f, m).has(says[k + 1]) ? { ...verdicts[i].f, rest: "not confirmed" } : m;
+    const [decision, category] = decide(f, rows[i]);
+    verdicts[i] = { ...verdicts[i], f, decision, category };
+  }
+}
+
 async function aiStep(env, b) {
   let rows = (await env.DB.prepare("SELECT * FROM jobs WHERE status = 'new' AND tries < 3 ORDER BY found_at DESC LIMIT 10").all()).results;
+  let long = 0;   // trimming long posts costs CPU (free plan: 10 ms a run): at most 5 per run, the others are next minute's
+  rows = rows.filter((j) => (j.description || "").length <= 2000 || ++long <= 5);
   if (!rows.length) return [];
   // 1) title screen (same as the laptop's prescreen): titles that alone show the job isn't for you
   try {
@@ -1117,6 +1196,7 @@ async function aiStep(env, b) {
     const [decision, category] = decide(f, j);
     return { f, decision, category };
   });
+  await readRest(env, b, rows, verdicts);   // the unread part of long posts, before any decision is final
   const passing = rows.map((j, i) => [j, verdicts[i]]).filter(([, v]) => v && v.decision === "keep");
   const fits = {};
   for (const [j, v] of passing) if (v.reused) fits[j.id] = { ...reuse.get(j.id).fit, reused: true };
@@ -1135,7 +1215,7 @@ async function aiStep(env, b) {
       looks++;
       try {
         const res = await groq(env, b, CONFIG.fit_prompt + "\n\n" + CONFIG.second_look,
-          "One result per job; n = job number.\n\n" + `#1 title: ${j.title}; company: ${j.company}\n` + condense(j.description, 5000),
+          "One result per job; n = job number.\n\n" + `#1 title: ${j.title}; company: ${j.company}\n` + splitJd(j.description, 12000)[0],
           CONFIG.fit_schema, "skill_fit_recheck", false, "medium");
         const r = res.find((x) => x && x.fit);
         if (r && ["strong", "partial"].includes(r.fit) && r.code !== false) fits[j.id] = { ...r, n: ft.n, second_look: "kept" };
@@ -1518,9 +1598,7 @@ async function onTelegram(env, update) {
   }
   const text = String(m.text || "").trim();
   const say = (t) => tg(env, b, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: t, parse_mode: "HTML" });
-  const replyTo = m.reply_to_message?.message_id;   // /claude, and a reply to a message Claude sent / the "System active" message
-  if (/^\/claude(@\w+)?(\s|$)/i.test(text) || (replyTo && (await getState(env, "claude_msgs", [])).includes(replyTo))) return claudeTelegram(env, b, m, text || String(m.caption || ""), say);
-  if (await applyTelegram(env, b, m, say, APPLY_H, READER_REPO)) return;  // verification code / link for a waiting portal, /apply, /applystatus
+  if (await applyTelegram(env, b, m, say, APPLY_H)) return;  // verification code / link for a waiting portal, /apply, /applystatus
   if (!text.startsWith("/")) return ingestForward(env, b, m, say);  // any non-command message = jobs to read
   if (text.startsWith("/priority")) {
     // ⭐ priority jobs (target companies) only, that you have NOT marked (Applied / Seen / Not for me) and not applied to by any route
@@ -1607,17 +1685,11 @@ async function onTelegram(env, update) {
       `💾 Cloud database today: ${Math.round(p.d1.r / 50000)}% of free reads, ${Math.round(p.d1.w / 1000)}% of free writes`);
   } else if (text.startsWith("/laptopoff") || text.startsWith("/cloud")) {
     // Hand everything to the cloud now: forget any laptop heartbeat (an always-on laptop pauses the cloud's
-    // readers for 15 min) and start the GitHub reader (LinkedIn + Indeed) at once instead of within 10 min.
+    // readers for 15 min).
     await setState(env, "laptop_seen", 0);
-    await setState(env, "gh_dispatch", 0);
-    let reader = "GitHub reader (LinkedIn + Indeed): not set up";
-    if (env.GH_TOKEN && READER_REPO) {
-      try { await dispatchReader(env, b); reader = "GitHub reader (LinkedIn + Indeed): started"; }
-      catch (e) { reader = `GitHub reader: couldn't start (${esc(String(e).slice(0, 80))})`; }
-    }
     await say("☁️ <b>The cloud is in charge.</b> Your laptop can be off.\n" +
               "• Telegram, Naukri, Internshala, Wellfound and career pages: read from the next minute\n" +
-              `• ${reader}\n• AI check and alerts: every minute\n\nSend /status in 2-3 minutes to see every source reading.`);
+              `• LinkedIn and Indeed: only a few through Apify; open the app on your laptop for all of them\n• AI check and alerts: every minute\n\nSend /status in 2-3 minutes to see every source reading.`);
   } else await say(HELP_TEXT);  // /help and anything unknown
 }
 
@@ -1629,7 +1701,6 @@ const HELP_TEXT = "🤖 <b>FresherPilot commands</b>\n\n" +
   "/dashboard - how many jobs you applied today (and priority ones)\n" +
   "/status - pipeline now: each source's last read, jobs per stage, alerts\n" +
   "/laptopoff - hand everything to the cloud right now (it reads 24/7 anyway)\n" +
-  "/claude - talk to Claude Code on your laptop (works while a session runs the link)\n" +
   "/stop - pause alerts\n" +
   "/resume - turn alerts back on\n" +
   "/help - this list\n\n" +
@@ -1641,51 +1712,25 @@ const HELP_TEXT = "🤖 <b>FresherPilot commands</b>\n\n" +
 const STEPS = { blog: srcBlog, telegram: srcTelegram, linkedin: srcLinkedIn, careers: srcCareers, internshala: srcInternshala,
                 wellfound: srcWellfound, apify: srcApify };
 
-// ---------------------------------------------------------------- the Claude link (Nov 21 2026)
-// /claude -> "System active" if a Claude Code session is polling (scripts/claude_link.py heartbeats through /api/claude/poll), else a clear "not active".
-// A reply to that message (or to anything Claude sent) lands in D1 claude_inbox; the session reads it and answers through /api/claude/say.
-// Only the owner's chat gets here (the stranger check above), so nobody else can talk to the session.
-const CLAUDE_ALIVE_MS = 90e3;
-async function ensureClaudeInbox(env) {
-  await env.DB.prepare("CREATE TABLE IF NOT EXISTS claude_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, text TEXT, tg_id INTEGER, reply_to INTEGER)").run();
-}
-async function claudeAlive(env) { return now() - (await getState(env, "claude_hb", 0)) < CLAUDE_ALIVE_MS; }
-async function claudeRemember(env, id) {
-  if (!id) return;
-  const l = await getState(env, "claude_msgs", []); l.push(id); await setState(env, "claude_msgs", l.slice(-80));
-}
-async function claudeTelegram(env, b, m, text, say) {
-  const body = text.replace(/^\/claude(@\w+)?/i, "").trim(), alive = await claudeAlive(env);
-  if (/^\/claude/i.test(text) && !body) {
-    if (!alive) return say("🔴 <b>Claude is not active right now.</b>\nOpen Claude Code on your laptop and tell it: <i>start the Telegram link</i> (or run <code>python -m scripts.claude_link</code>). Then send /claude again.");
-    const r = await tg(env, b, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, parse_mode: "HTML", text: "🟢 <b>System active.</b>\nReply to <b>this message</b> with what you want. Claude gets it and answers here." });
-    await claudeRemember(env, r?.result?.message_id);
-    return;
-  }
-  await ensureClaudeInbox(env);
-  await env.DB.prepare("INSERT INTO claude_inbox (at, text, tg_id, reply_to) VALUES (?, ?, ?, ?)").bind(now(), (body || text).slice(0, 4000), m.message_id, m.reply_to_message?.message_id || null).run();
-  await say(alive ? "✓ Sent to Claude. The answer comes here." : "✓ Saved, but Claude is <b>not active</b> right now. It reads this when a session starts the link.");
-}
-
 // ---------------------------------------------------------------- pipeline status (dashboard + /status)
 
 // Where every job is right now, per source and per stage, so a stall is visible at a glance.
 async function pipelineStatus(env) {
   const t = now(), H = 3600 * 1000;
-  const [ok, err, tg, gh, ap] = await Promise.all([getState(env, "src_ok", {}), getState(env, "src_err", {}),
-    getState(env, "tg_quick", {}), getState(env, "gh_read", {}), getState(env, "ap", {})]);
+  const [ok, err, tg, ap] = await Promise.all([getState(env, "src_ok", {}), getState(env, "src_err", {}),
+    getState(env, "tg_quick", {}), getState(env, "ap", {})]);
   const per = (await env.DB.prepare(`SELECT source, SUM(found_at > ?) AS f1, COUNT(*) AS f24, SUM(status = 'keep') AS k24,
     MAX(found_at) AS last FROM jobs WHERE found_at > ? GROUP BY source`).bind(t - H, t - 24 * H).all()).results;
   const by = Object.fromEntries(per.map((r) => [r.source, r]));
   const mins = (ms) => (ms ? Math.round((t - ms) / 60000) : null);
   const naukriStart = Object.entries(ap.last || {}).filter(([k]) => k.startsWith("naukri")).map(([, v]) => v).sort().pop();
-  const ghTimes = (keys) => Math.max(0, ...keys.map((k) => (gh[k] || 0) * 1000));
+  const liStart = Math.max(0, ...Object.entries(ap.last || {}).filter(([k]) => k.startsWith("li:")).map(([, v]) => v));
   // name, read by, expected minutes between reads, last good read (ms)
   const rows = [
-    ["LinkedIn", "GitHub reader (4 machines)", 5, ghTimes(["linkedin_li0", "linkedin_li1", "linkedin_li2", "linkedin_li3", "linkedin"])],
-    ["Indeed", "GitHub reader", 8, ghTimes(["indeed", "indeed_ic0", "indeed_ic1"])],
+    ["LinkedIn", "laptop app (open) + Apify", 180, liStart],
+    ["Indeed", "laptop app (open) + Apify", 480, (ap.last || {}).indeed || 0],
     ["Telegram", "cloud, checked every minute", 2, tg.checked || 0],
-    ["Naukri", "cloud via Apify", 8, naukriStart || 0],
+    ["Naukri", "laptop app (open) + Apify", 60, naukriStart || 0],
     ["Internshala", "cloud", 8, (ok.srcInternshala || {}).at || 0],
     ["Wellfound", "cloud", 16, (ok.srcWellfound || {}).at || 0],
     ["Careers", "cloud (company career pages)", 16, (ok.srcCareers || {}).at || 0],
@@ -1715,34 +1760,7 @@ async function pipelineStatus(env) {
            alerts_paused: !!(await getState(env, "alerts_off", false)), last_error: await getState(env, "last_error", null) };
 }
 
-const READER_REPO = CONFIG.reader_repo || "";  // FP_READER_REPO in .env (owner/repo of github_reader/)
-const READER_EVERY_MS = 10 * 60 * 1000;
-
-async function dispatchReader(env, b) {
-  if (!READER_REPO) return;
-  // fast.yml = the target-company searches, the company career sites and a 20 s blog poke (their own workflow, own queue)
-  const lastFast = await getState(env, "gh_dispatch_fast", 0);
-  if (now() - lastFast >= READER_EVERY_MS) {
-    await setState(env, "gh_dispatch_fast", now());
-    for (const wf of ["fast.yml", "indeed.yml"]) {  // each has its own queue (concurrency group): one running + one waiting
-      await b.fetch(`https://api.github.com/repos/${READER_REPO}/actions/workflows/${wf}/dispatches`, {
-        method: "POST", body: JSON.stringify({ ref: "main" }),
-        headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "fresherpilot-cloud",
-                   "X-GitHub-Api-Version": "2022-11-28" } }).catch(() => {});
-    }
-  }
-  const last = await getState(env, "gh_dispatch", 0);
-  if (now() - last < READER_EVERY_MS) return;
-  await setState(env, "gh_dispatch", now());
-  const r = await b.fetch(`https://api.github.com/repos/${READER_REPO}/actions/workflows/read.yml/dispatches`, {
-    method: "POST", body: JSON.stringify({ ref: "main" }),
-    headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "fresherpilot-cloud",
-               "X-GitHub-Api-Version": "2022-11-28" } });
-  if (r.status !== 204) throw new Error(`GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 120)}`);
-}
-
-// AI check + alerts. Called by the cron tick AND right after /api/ingest (so a job a reader just found is judged and alerted at once,
-// not at the next minute). A 45 s lock keeps the two from judging the same jobs twice.
+// AI check + alerts, called by the cron tick. A 45 s lock keeps two runs from judging the same jobs twice.
 async function aiAndAlerts(env, b, tight) {
   const lockAt = await getState(env, "ai_lock", 0);
   if (now() - lockAt < 45000) return { kept: [], sent: 0 };
@@ -1822,7 +1840,7 @@ async function tick(env, only = null) {
   }
   // Laptop off: start the GitHub Actions reader (LinkedIn + Indeed) every 10 min. GitHub's own schedule is
   // unreliable (Nov 5: one run in 6.5 h for "*/10"); this cron fires every minute.
-  if (!only && env.GH_TOKEN) await dispatchReader(env, b).catch(async (e) => setState(env, "last_error", `reader: ${String(e).slice(0, 200)}`));
+
   const { kept, sent } = await aiAndAlerts(env, b, tight);
   // tidy up once a day (all by indexed time columns): jobs > 21 days (= KEEP_JOBS_DAYS), seen ids > 45 days (a
   // repost after that is checked again, the too_old rule drops stale ones), claims past SHOWN_FOR, alerts/actions > 30 days
@@ -1948,73 +1966,13 @@ async function route(req, env, ctx) {
       const rows = (await env.DB.prepare("SELECT day, provider, model, key_no, step, calls, fails, tok_in, tok_out, tok_total, tok_cached FROM ai_usage WHERE day >= ? ORDER BY day, provider, model, key_no, step").bind(from).all()).results;
       return json({ day_is: "IST", groq_limit_per_key_model_per_day: 200000, rows });
     }
-    if (url.pathname === "/api/claude/poll") {   // the session's link: heartbeat + new messages after ?after=<id>
-      await ensureClaudeInbox(env);
-      if (now() - (await getState(env, "claude_hb", 0)) > 30e3) await setState(env, "claude_hb", now());
-      const rows = (await env.DB.prepare("SELECT id, at, text, reply_to FROM claude_inbox WHERE id > ? ORDER BY id LIMIT 20").bind(+(url.searchParams.get("after") || 0)).all()).results;
-      return json({ ok: true, messages: rows });
-    }
-    if (url.pathname === "/api/claude/say" && req.method === "POST") {   // Claude's answer to the owner's Telegram (replying to it continues the conversation)
-      const body = await req.json().catch(() => ({})), text = String(body.text || "").slice(0, 3900);
-      if (!text) return json({ detail: "empty" }, 400);
-      const r = await tg(env, new Budget(5), "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: "🤖 " + text, ...(body.reply_to ? { reply_to_message_id: body.reply_to } : {}) });
-      await claudeRemember(env, r?.result?.message_id);
-      return json({ ok: !!r?.ok, message_id: r?.result?.message_id || null, error: r?.ok ? null : r?.description || "send failed" });
-    }
-    if (url.pathname === "/api/claude/stop") { await setState(env, "claude_hb", 0); return json({ ok: true }); }   // the session says goodbye: /claude shows "not active" at once
     if (url.pathname === "/api/status") {
       const c = await env.DB.prepare("SELECT COUNT(*) AS n, SUM(status='keep') AS k, SUM(status='new') AS p, SUM(status='reject') AS r FROM jobs WHERE found_at > ?").bind(now() - DAY).first();
       return json({ d1: await d1Use(env), laptop_seen: await getState(env, "laptop_seen", 0), jobs: c, last_error: await getState(env, "last_error", null),
                     li_backoff: await getState(env, "li_backoff", 0), naukri: await getState(env, "nk", {}) });
     }
     if (url.pathname === "/api/tick" && req.method === "POST") return json(await tick(env, url.searchParams.get("step")));  // manual run (testing)
-    // ---- GitHub Actions reader (github_reader/): reads LinkedIn + Indeed while the laptop is off (Cloudflare's
-    // IPs are rate-limited there; GitHub's runners measured 31/32 LinkedIn searches OK, Indeed 360/360, Nov 5).
-    if (url.pathname === "/api/reader") {
-      const laptopSeen = await getState(env, "laptop_seen", 0);
-      const quiet = now() - laptopSeen >= LAPTOP_QUIET_MS || url.searchParams.get("force") === "1";  // force = testing
-      const read = await getState(env, "gh_read", {});
-      let known = [];
-      const asOf = now();
-      if (quiet) {
-        // The reader keeps what it got and asks only for IDs added since its last round (`since`): sending the whole
-        // 21-day list every ~2 min from 3 machines read >5M D1 rows a day (free limit, Nov 5).
-        const since = +(url.searchParams.get("since") || 0);
-        const boards = (url.searchParams.get("boards") || "LinkedIn,Indeed").split(",").filter((x) => ["LinkedIn", "Indeed", "Careers"].includes(x));
-        for (const src of boards) {
-          const rows = since
-            ? (await env.DB.prepare("SELECT id FROM seen INDEXED BY seen_at WHERE at > ? AND id >= ? AND id < ?")
-                .bind(since - 5 * 60000, `${src}:`, `${src};`).all()).results  // only ids added since the last round
-            : (await env.DB.prepare("SELECT id FROM seen WHERE id >= ? AND id < ?").bind(`${src}:`, `${src};`).all()).results;  // PK range
-          known.push(...rows.map((r) => r.id));
-        }
-      }
-      return json({ quiet, as_of: asOf, laptop_seen: laptopSeen, read, known, li_searches: CONFIG.li_searches, li_companies: CONFIG.li_companies || [], li_company_every_min: CONFIG.li_company_every_min || 8,
-                    indeed_roles: CONFIG.indeed_roles || [], places: CONFIG.places || [],
-                    posted_within_days: CONFIG.posted_within_days });
-    }
-    if (url.pathname === "/api/reader/dispatch" && req.method === "POST") {  // test: start the GitHub reader now
-      if (!env.GH_TOKEN) return json({ ok: false, error: "GH_TOKEN secret missing" });
-      await setState(env, "gh_dispatch", 0);
-      try { await dispatchReader(env, new Budget(5)); return json({ ok: true }); }
-      catch (e) { return json({ ok: false, error: String(e).slice(0, 300) }); }
-    }
-    if (url.pathname === "/api/titles" && req.method === "POST") {  // the laptop's free title rules
-      const titles = ((await req.json()).titles || []).slice(0, 500);
-      return json({ keep: titles.map((t) => !titleExcluded(String(t || ""))) });
-    }
-    if (url.pathname === "/api/ingest" && req.method === "POST") {
-      const body = await req.json();
-      const jobs = (body.jobs || []).filter((j) => j && j.id && j.source && j.title).slice(0, 300);
-      const added = await addJobs(env, jobs);
-      if (body.read) await setState(env, "gh_read", { ...(await getState(env, "gh_read", {})), ...body.read });
-      if (added && ctx) ctx.waitUntil((async () => {  // judge + alert now, not at the next cron minute
-        const b = new Budget(45);
-        await aiAndAlerts(env, b, d1Tight(await d1Use(env))).catch(async (e) => setState(env, "last_error", `ingest-ai: ${String(e).slice(0, 160)}`));
-      })());
-      return json({ added });
-    }
     return json({ detail: "not found" }, 404);
   }
 }
-export { looseKeys, decide, titleExcluded, boardReject, parsePost, condense };
+export { looseKeys, decide, titleExcluded, boardReject, parsePost, splitJd, mergeRest };

@@ -414,96 +414,6 @@ def naukri(terms: list[str], places: list[str], hours: float, skip_ids: set[str]
     return jobs
 
 
-# ---------------------------------------------------------------- freehire.me (free public job API)
-# Nov 24 2026: strelov1/freehire crawls company ATS pages (Workday, Phenom, Oracle, SuccessFactors, Greenhouse...) and
-# boards we don't read (Hirist, Foundit, Shine, Cutshort, Jobgether...). Keyless public API for personal use, 300
-# requests/min. Measured: ~1,700 India tech postings/day that are not from boards we read ourselves.
-
-_FH_URL = "https://freehire.me/api/v1/jobs/search"
-# we read the first five directly (faster, full data); jobleads = a European aggregator re-posting LinkedIn (253 of 479 in 6 h)
-_FH_OWN_BOARDS = "linkedin,naukri,indeed,internshala,wellfound,jobleads"
-_FH_CATEGORIES = ("backend,ml_ai,ai_engineering,data_science,data_engineering,data_analytics,software_engineering,"
-                  "fullstack,frontend,devops,sre,qa,mobile,security")
-# job boards (anything else freehire lists is a company's own career site -> source "Careers")
-_FH_BOARDS = {"hirist", "foundit", "shine", "cutshort", "jobgether", "jobleads", "unstop", "telegram", "startupjobs", "instahyre",
-              "glassdoor", "helixjobs", "pandape", "whatjobs", "remoteok", "weworkremotely", "himalayas", "remotive", "apna",
-              "timesjobs", "iimjobs", "updazz", "freshersworld", "monster"}
-_fh_throttle = _Throttle(1.0)
-
-
-def freehire(hours: float, skip_ids: set[str] | None = None, max_pages: int = 20, keep=None) -> list[dict[str, Any]]:
-    """India tech jobs freehire first saw in the last `hours` (newest first, stops at a page of known ones).
-    Senior / lead / staff postings and our own boards are excluded by freehire's filters. Search results carry only
-    ~1,000 characters of description: jobs that `keep(job)` accepts (free title / city rules) get the full text."""
-    skip = set(skip_ids or ())
-    days = max(1, min(30, int((hours + 23) // 24)))
-    cutoff = datetime.now(timezone.utc).timestamp() - hours * 3600
-    out: list[dict[str, Any]] = []
-    for page in range(max_pages):
-        params = {"countries": "IN", "category": _FH_CATEGORIES, "seniority_exclude": "senior,lead,staff,principal,c_level,middle",
-                  "source_exclude": _FH_OWN_BOARDS, "open_within_days": days, "sort": "created_at", "order": "desc",
-                  "limit": 100, "offset": page * 100}
-        _fh_throttle.wait()
-        r = requests.get(_FH_URL, params=params, headers=_HEADERS, timeout=40)
-        if r.status_code == 429:
-            raise Blocked("freehire rate limit (429)")
-        r.raise_for_status()
-        rows = r.json().get("data") or []
-        new = 0
-        for x in rows:
-            seen = _parse_date(x.get("created_at"))
-            if seen and seen.timestamp() < cutoff:
-                continue
-            jid = "fh-" + str(x.get("public_slug") or "")
-            if jid == "fh-" or jid in skip:
-                continue
-            new += 1
-            job = _freehire_job(x, jid)
-            if not job:
-                continue
-            if len(job["description"]) >= 900 and (keep is None or keep(job)):
-                try:
-                    _fh_throttle.wait()
-                    d = requests.get(f"https://freehire.me/api/v1/jobs/{x['public_slug']}", headers=_HEADERS, timeout=30).json().get("data") or {}
-                    if len(str(d.get("description") or "")) > 900:
-                        job["description"] = strip_html(str(d["description"]))
-                except Exception:  # noqa: BLE001 — keep the short text
-                    pass
-            out.append(job)
-        oldest = _parse_date(rows[-1].get("created_at")) if rows else None
-        if len(rows) < 100 or not new or (oldest and oldest.timestamp() < cutoff):
-            break
-    return out
-
-
-def _freehire_job(x: dict[str, Any], jid: str) -> dict[str, Any] | None:
-    title = strip_html(str(x.get("title") or "")).strip()
-    if not title:
-        return None
-    enr = x.get("enrichment") if isinstance(x.get("enrichment"), dict) else {}
-    years = enr.get("experience_years_min")
-    origin = str(x.get("source") or "")
-    posted = _parse_date(x.get("posted_at")) or _parse_date(x.get("created_at"))
-    board = origin.lower().split("-")[0] in _FH_BOARDS
-    return {
-        "id": jid,
-        "source": "Freehire" if board else "Careers",
-        "via_board": origin,
-        "title": title,
-        "company": strip_html(str(x.get("company") or "")) or "Unknown",
-        "location": str(x.get("location") or "") or ", ".join(x.get("cities") or []) or "India",
-        "experience": f"{years}+ years" if isinstance(years, (int, float)) and years > 0 else "Not specified",
-        "salary": "Not disclosed",
-        "posted": posted.date().isoformat() if posted else "",
-        "posted_days": _days_ago(posted),
-        "skills": [str(s) for s in (x.get("skills") or [])][:30],
-        "url": re.sub(r"[?&]utm_source=freehire\.me$", "", str(x.get("url") or "")),
-        "description": strip_html(str(x.get("description") or "")),
-        "work_type": str(x.get("employment_type") or ""),
-        # a company career page = company-site apply; a board link (Shine, Hirist...) is left to route.classify
-        "apply_mode": "" if board else "site",
-    }
-
 
 # ---------------------------------------------------------------- Internshala (public job pages)
 
@@ -841,7 +751,7 @@ def resolve_blog(url: str) -> dict[str, str] | None:
     if blocks:
         best = max(blocks, key=lambda d: len(d.find_all(["p", "ul", "h2", "table"], recursive=False)))
         body = "\n".join(x.get_text(" ", strip=True) for x in best.find_all(["h2", "h3", "p", "li", "td"]))
-    return {"url": official or url, "description": body[:5000]}
+    return {"url": official or url, "description": body[:16000]}
 
 
 def telegram(channels: Iterable[str], hours: float, pages: int = 5,

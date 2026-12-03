@@ -33,11 +33,8 @@ Recommended: **Zero Trust → Access → Applications** → add `jobs.<your-doma
 2. Start the app: `python main.py` (or `scripts\start_public.bat`). Keep the PC awake.
 
 ### Keep it running all the time (PC)
-`powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1` puts a shortcut in your Windows
-Startup folder: at every sign-in a hidden watchdog (`scripts/keep_running.py`) starts the app and starts
-it again within a minute if it stops (logs in `logs/`). The app keeps Windows from sleeping while it
-runs and starts reading jobs + sending Telegram alerts by itself (no page needs to be open).
-Stop: `scripts\stop.ps1`. Remove autostart: `install_autostart.ps1 -Remove`.
+Run `scripts\run_forever.cmd`: it starts the app and starts it again within 5 s if it ever stops (create
+`logs\supervisor_stop` to end it).
 Laptop: Control Panel → Power Options → "Choose what closing the lid does" → *Do nothing* (plugged in).
 
 Cloudflare Workers / Pages (`wrangler`) can't run FresherPilot: it is a long-running Python server

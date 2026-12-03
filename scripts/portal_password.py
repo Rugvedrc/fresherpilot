@@ -1,5 +1,5 @@
 """Print the password the auto-apply bot uses on a portal:  python -m scripts.portal_password careers.ibm.com
-Same derivation as github_reader/applybot/cloud.py (HMAC of the host with APPLY_PW_SECRET from .env)."""
+Same derivation as applybot/cloud.py (HMAC of the host with APPLY_PW_SECRET from .env)."""
 import base64, hashlib, hmac, sys
 from dotenv import dotenv_values
 

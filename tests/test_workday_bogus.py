@@ -7,7 +7,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "github_reader"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 PAGE = """<!doctype html><html><body>
 <div data-automation-id="workExperienceSection"><h3>Work Experience</h3>

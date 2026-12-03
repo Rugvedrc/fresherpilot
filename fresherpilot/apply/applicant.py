@@ -12,7 +12,6 @@ Autofill works in two steps for every form field the browser extension sends:
 
 from __future__ import annotations
 
-import difflib
 import json
 import re
 import threading
@@ -136,9 +135,9 @@ def _norm(text: str) -> str:
 
 
 def match_option(value: str, options: list[str]) -> str:
-    """The option that means value, or "" (ONE strict matcher for the whole system: github_reader/applybot/choose.match_option).
+    """The option that means value, or "" (ONE strict matcher for the whole system: applybot/choose.match_option).
     No fuzzy ratio, no 'closest row', no first-row fallback: a near miss (India -> Indiana, Male -> Female) is worse than an empty field."""
-    from github_reader.applybot.choose import match_option as _strict
+    from applybot.choose import match_option as _strict
 
     return _strict(value, options)
 
@@ -487,7 +486,7 @@ def application_email(job: dict[str, Any], required_subject: str = "") -> dict[s
     profile = load_profile()
     me = profile.get("personal", {})
     name = " ".join(x for x in [me.get("first_name"), me.get("last_name")] if x) or me.get("full_name", "")
-    jd = f"{job.get('title', '')} at {job.get('employer') or job.get('company', '')}\n{(job.get('description') or '')[:5000]}"
+    jd = f"{job.get('title', '')} at {job.get('employer') or job.get('company', '')}\n{jd_focus(job.get('description') or '', 5000)}"
     have, lacking = _jd_keywords(jd)
     user = (f"PROFILE:\n{compact_profile(profile)}\n\nRESUME:\n{_resume_body()}\n\nJOB:\n{jd}\n\n"
             f"JD KEYWORDS THE RESUME SUPPORTS: {', '.join(have) or '-'}\nJD KEYWORDS NOT IN THE RESUME: {', '.join(lacking) or '-'}\n"
@@ -495,7 +494,7 @@ def application_email(job: dict[str, Any], required_subject: str = "") -> dict[s
     # The post's own wording about the email (subject, what to write or attach, code words, file names): it wins
     # over the default style below.
     ins = job.get("apply_instructions") or {}
-    excerpt = llm_filter._instruction_snippets(job.get("description") or "", 1800)
+    excerpt = jd_focus(job.get("description") or "", 1800)
     user += (f"\nPOST'S INSTRUCTIONS FOR THIS EMAIL (follow them exactly, e.g. required body lines, details to list, "
              f"reference code, file name, what to attach):\nSummary: {ins.get('summary') or '-'}\nExcerpts: {excerpt or '-'}")
     try:
@@ -525,6 +524,12 @@ def _resume_body() -> str:
     text = _resume_text()
     body = text.split("\nPROFILE", 1)[-1].split("\nEDUCATION", 1)[0]
     return re.sub(r"[ \t]+", " ", body).strip()[:4500]
+
+
+def jd_focus(text: str, limit: int) -> str:
+    from fresherpilot.jobs import jd
+
+    return jd.focus(text, limit)
 
 
 def _is_essay(field: dict[str, Any]) -> bool:
@@ -597,7 +602,7 @@ def _llm_batch(batch: list[dict[str, Any]], profile_text: str, job_context: str)
     user = f"PROFILE:\n{profile_text}\n\n"
     if essay:
         have, lacking = _jd_keywords(job_context)
-        user += f"RESUME:\n{_resume_body()}\n\nJOB:\n{job_context[:6000] or '(unknown)'}\n\n"
+        user += f"RESUME:\n{_resume_body()}\n\nJOB:\n{jd_focus(job_context, 6000) or '(unknown)'}\n\n"
         if have:
             user += "JD KEYWORDS THE RESUME SUPPORTS (use these exact words): " + ", ".join(have) + "\n"
         if lacking:
@@ -909,7 +914,7 @@ def apply_kit(job: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
     profile = load_profile()
     job_text = (
         f"Title: {job.get('title')}\nCompany: {job.get('employer') or job.get('company')}\nLocation: {job.get('location')}\n"
-        f"Description:\n{(job.get('description') or '')[:4000]}"
+        f"Description:\n{jd_focus(job.get('description') or '', 4000)}"
     )
     user = f"PROFILE:\n{compact_profile(profile)}\n\nRESUME:\n{_resume_body()}\n\nJOB:\n{job_text}"
     messages = [{"role": "system", "content": KIT_RULES}, {"role": "user", "content": user}]
