@@ -37,6 +37,7 @@ ACTOR_TIMEOUT = timedelta(minutes=15)
 
 
 _PICK: dict[str, Any] = {"token": "", "at": 0.0}
+_PICK_BAD: dict[str, float] = {}  # key -> do not use before (a run was refused)
 _PICK_LOCK = threading.Lock()
 
 
@@ -46,45 +47,44 @@ def _api_tokens() -> list[str]:
     return [t for t in re.split(r"[,;\s]+", users.key("APIFY_API_KEY").strip()) if t]
 
 
-def _credit_left(token: str) -> float | None:
-    """USD left this month on one Apify key (None = the key was rejected / unreachable)."""
+def _limits(token: str) -> dict[str, Any] | None:
+    """{left, end} of one Apify key (None = the key was rejected / unreachable)."""
     try:
         import requests
 
         r = requests.get("https://api.apify.com/v2/users/me/limits", headers={"Authorization": f"Bearer {token}"}, timeout=10)
-        d = r.json().get("data") if r.status_code == 200 else None
-        if not d:
-            return None
-        return float(d["limits"]["maxMonthlyUsageUsd"] - d["current"]["monthlyUsageUsd"])
+        d = r.json()["data"]
+        return {"token": token, "left": float(d["limits"]["maxMonthlyUsageUsd"] - d["current"]["monthlyUsageUsd"]),
+                "end": datetime.fromisoformat(d["monthlyUsageCycle"]["endAt"].replace("Z", "+00:00"))}
     except Exception:  # noqa: BLE001
         return None
 
 
+def _all_limits() -> list[dict[str, Any]]:
+    """Every working key, in the order they are used: the one whose cycle resets first goes first (its credit expires first)."""
+    return sorted(filter(None, map(_limits, _api_tokens())), key=lambda x: x["end"])
+
+
 def _api_token() -> str:
-    """The Apify key to use now: the first one that works and still has credit (checked at most every 10 min);
-    if none has enough, the one with the most left. Several keys = automatic fallback."""
+    """The Apify key to use now: one key until its credit is used up, then the next (checked at most every 10 min);
+    if none has enough, the one with the most left."""
     tokens = _api_tokens()
     if len(tokens) <= 1:
         return tokens[0] if tokens else ""
     with _PICK_LOCK:
         if _PICK["token"] in tokens and time.time() - _PICK["at"] < 600:
             return _PICK["token"]
-        best, best_left = tokens[0], -1.0
-        for t in tokens:
-            left = _credit_left(t)
-            if left is None:
-                continue
-            if left >= cfg.MIN_RUN_USD + 0.01:
-                best = t
-                break
-            if left > best_left:
-                best, best_left = t, left
-        _PICK.update(token=best, at=time.time())
-        return best
+        keys = [k for k in _all_limits() if _PICK_BAD.get(k["token"], 0) < time.time()]
+        best = next((k for k in keys if k["left"] >= cfg.MIN_RUN_USD + 0.01), None) or max(keys, key=lambda k: k["left"], default=None)
+        token = best["token"] if best else tokens[0]
+        _PICK.update(token=token, at=time.time())
+        return token
 
 
-def _repick() -> None:
-    """A run failed on credit / auth: look at all keys again on the next call."""
+def _repick(token: str = "") -> None:
+    """A run failed on credit / auth: leave that key alone for 30 min and look at all keys again on the next call."""
+    if token:
+        _PICK_BAD[token] = time.time() + 1800
     _PICK["at"] = 0.0
 
 
@@ -385,6 +385,7 @@ def _run_actor(name: str, actor_id: str, run_input: dict[str, Any], max_charge: 
 
 
 def _run_actor_now(name: str, actor_id: str, run_input: dict[str, Any], max_charge: float) -> tuple[str, list[dict[str, Any]], str | None, float | None]:
+    token = _api_token()
     client = _client()
     try:
         run = client.actor(actor_id).call(
@@ -405,7 +406,7 @@ def _run_actor_now(name: str, actor_id: str, run_input: dict[str, Any], max_char
         return name, items, None, cost
     except Exception as exc:  # noqa: BLE001 — surface actor errors to the UI
         if re.search(r"credit|limit|usage|401|402|403|unauthor|token|payment", str(exc), re.I):
-            _repick()  # this key may be used up: the next run takes the next working key
+            _repick(token)  # this key may be used up: the next run takes the next working key
         return name, [], str(exc), None
 
 
@@ -453,11 +454,17 @@ def _apify_allowance(old: dict[str, Any], now: datetime) -> float:
     try:
         import requests
 
-        headers = {"Authorization": f"Bearer {_api_token()}"}
-        d = requests.get("https://api.apify.com/v2/users/me/limits", headers=headers, timeout=20).json()["data"]
-        left = d["limits"]["maxMonthlyUsageUsd"] - d["current"]["monthlyUsageUsd"]
-        end = datetime.fromisoformat(d["monthlyUsageCycle"]["endAt"].replace("Z", "+00:00"))
-        days_left = max(1, (end - now).days + 1)
+        active = _api_token()
+        headers = {"Authorization": f"Bearer {active}"}
+        keys = _all_limits()
+        mine = next((k for k in keys if k["token"] == active), None)
+        if not mine:
+            raise RuntimeError("Apify key rejected or unreachable")
+        # several keys: the day's budget is the sum of every key's own (credit left / days until it resets)
+        left = sum(max(0.0, k["left"]) for k in keys)
+        days = {k["token"]: max(1, (k["end"] - now).days + 1) for k in keys}
+        per_day = sum(max(0.0, k["left"]) / days[k["token"]] for k in keys)
+        days_left = days[active]
         spent_today = local_spent
         try:
             usage = requests.get("https://api.apify.com/v2/users/me/usage/monthly", headers=headers, timeout=20).json()["data"]
@@ -466,11 +473,12 @@ def _apify_allowance(old: dict[str, Any], now: datetime) -> float:
                                 if str(x.get("date", ""))[:10] == today), 0.0)
         except Exception:  # noqa: BLE001
             pass
-        allowance = max(0.0, (left + spent_today) / days_left - spent_today)
+        allowance = max(0.0, per_day + spent_today / days_left - spent_today)
         # A day that went over (tests, a catch-up run) must not stop Naukri until tomorrow: each hourly fetch may
         # still spend a small amount while the month has room (runs only pay for new jobs: usually $0.001-0.01).
         if left > 0.5:
-            allowance = max(allowance, min(cfg.MIN_RUN_USD + 0.005, left / days_left))  # just above the smallest run
+            allowance = max(allowance, min(cfg.MIN_RUN_USD + 0.005, per_day))  # just above the smallest run
+        allowance = min(allowance, max(0.0, mine["left"]))  # runs start on this key: never plan past its credit
         _BUDGET_INFO.clear()
         _BUDGET_INFO.update(left=round(left, 3), days_left=days_left, spent_today=round(spent_today, 3),
                             allowance=round(allowance, 3))
@@ -721,9 +729,70 @@ _NATIONWIDE = re.compile(r"\bpan[\s-]*india\b|\b(across|all over|all|anywhere in
                          r"\bwork from home\b|\bnationwide\b|\bany\s+location\b|\ball\s+locations\b", re.I)
 
 
+# A state alone ("MH, India", "Karnataka"): the city is unknown, so it stays (Indeed labels many jobs like this)
+_STATE_ONLY = re.compile(r"^\W*(?:mh|ka|ts|tg|gj|maharashtra|karnataka|telangana|gujarat)\W*(?:india|in)?\W*$")
+_VAGUE = re.compile(r"^\W*(?:india|in|not specified|various|multiple)?\W*$")
+_WFH = re.compile(r"remote|work from home|\bwfh\b")
+_PAY_LPA = re.compile(r"(\d+(?:\.\d+)?)\s*(?:(?:lpa|l\.p\.a|lakhs?|lacs?)\s*)?(?:-|–|to)?\s*(\d+(?:\.\d+)?)?\s*(?:lpa\b|l\.p\.a|lakhs?\b|lacs?\b)")
+_PAY_RS = re.compile(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*)[^a-z]{0,30}?(?:a|per|/)\s*(year|annum|month)")
+_CO_GENERIC = re.compile(r"\b(technologies|technology|services|service|limited|ltd|pvt|private|india|inc|systems|software|solutions|global|group|"
+                         r"corporation|corp|llc)\b")
+
+
+def _co_key(name: Any) -> str:
+    """Same as coKey in cloud/src/index.js."""
+    s = _CO_GENERIC.sub(" ", str(name or "").lower().replace("&", ""))
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
+
+
+def is_priority(company: Any) -> bool:
+    k = _co_key(company)
+    return bool(k) and any(k == t or k.startswith(t + " ") for t in map(_co_key, cfg.PRIORITY_COMPANIES))
+
+
+def pay_lpa(job: dict[str, Any]) -> float:
+    """The salary a post states, in LPA: the LOWEST number of the range ("3-10 LPA" = 3; "up to 10 LPA" proves nothing). 0 = not stated.
+    The board's salary field first; the description only when that has none."""
+    for text in (str(job.get("salary") or ""), str(job.get("description") or "")[:6000]):
+        text = text.lower()
+        found: list[float] = []
+        for m in _PAY_LPA.finditer(text):
+            before = text[max(0, m.start() - 12):m.start()]
+            v = float(m.group(1))
+            if 0.5 <= v <= 60 and "up to" not in before and "upto" not in before:
+                found.append(v)
+        for m in _PAY_RS.finditer(text):
+            v = float(m.group(1).replace(",", "")) * (12 if m.group(2) == "month" else 1) / 100000
+            if 0.5 <= v <= 60 and "up to" not in text[max(0, m.start() - 12):m.start()]:
+                found.append(v)
+        if found:
+            return min(found)
+    return 0.0
+
+
+def location_lane(job: dict[str, Any]) -> str:
+    """"near" = your cities (or city unknown), "far" = elsewhere / remote-only but a priority company or a good stated salary
+    (alert only, never auto-applied), "" = not wanted. Only used while accept_cities is set. Mirrored in the Worker (locationLane)."""
+    p = _prefs()
+    words = {w for c in p.get("accept_cities") or [] for w in cfg.CITY_ALIASES.get(str(c).lower(), [str(c).lower()])}
+    loc = str(job.get("location") or "").lower()
+    if any(w in loc for w in words) or _VAGUE.match(loc) or _STATE_ONLY.match(loc):
+        return "near"
+    if _FOREIGN.search(loc) and "india" not in loc:
+        return ""
+    if _NATIONWIDE.search(loc) and not _WFH.search(loc):
+        return "near"
+    floor = float(p.get("far_min_lpa") or 0)
+    if is_priority(job.get("company")) or (floor and not _WFH.search(loc) and pay_lpa(job) >= floor):
+        return "far"
+    return ""
+
+
 def in_wanted_location(job: dict[str, Any]) -> bool:
     """Free check of a job's location text against the user's cities (catches what a board's own
     location search let through, and the free career pages). Unknown / "India"-only locations stay."""
+    if _prefs().get("accept_cities"):
+        return location_lane(job) != ""
     cities, remote = _locations()
     loc = str(job.get("location") or "").lower()
     if not cities and not remote:  # anywhere in India: only drop clearly foreign places
@@ -946,7 +1015,7 @@ def fetch_latest_jobs(progress: Callable[[int, int, list[str]], None] | None = N
             fresh = first_seen is None or datetime.fromisoformat(first_seen) >= cutoff
         except ValueError:
             fresh = True
-        if key not in seen and fresh and in_wanted_location(job):  # changing cities also hides old jobs
+        if key not in seen and fresh and (_prefs().get("accept_cities") or in_wanted_location(job)):  # the accept_cities filter is for new jobs only
             seen.add(key)
             jobs.append(_stamp(job, now))
 

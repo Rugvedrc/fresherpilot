@@ -131,7 +131,8 @@ def t_entry_and_plan() -> None:
                                         {"do": "click", "id": "b1"}]}, snap, lambda l: True, [], profile=prof)
     check("plan: education entry 2 gets education[1]", acts[0]["value"], "XYZ Junior College")
     check("plan: unreadable question not filled", acts[1]["do"], "_dropped")
-    check("plan: lower-ranked entry click replaced", acts[2]["id"], "b2")
+    # Dec 5: the AI's click is never rewritten into "a better way in" (Dec 4 Micron: the rewrite chose a match-score widget); the ranking is advice in the prompt
+    check("plan: the AI's entry click is kept (no rewrite)", acts[2]["id"], "b1")
 
 
 def t_unknown_tech() -> None:

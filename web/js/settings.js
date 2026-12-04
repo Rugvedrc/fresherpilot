@@ -1,7 +1,7 @@
 /* Settings: API keys, Telegram, search preferences, account, data. Profile: applicant details used to fill forms. */
 (() => {
   const { $, $$, esc, I, api, toast, bus, sleep } = FP;
-  const LISTS = ["skills", "roles", "linkedin_titles", "off_stack", "locations", "telegram_channels"];
+  const LISTS = ["skills", "roles", "linkedin_titles", "off_stack", "locations", "accept_cities", "telegram_channels"];
   const KEYS = [["GROQ_API_KEY", "Groq API key(s)", "Comma-separated. Used in order; the next takes over when one hits its daily limit.", "gsk_…"], ["NVIDIA_API_KEY", "NVIDIA API key(s)", "Optional backup (build.nvidia.com). Used when Groq's main models are used up.", "nvapi-…"], ["APIFY_API_KEY", "Apify API token", "Used for Naukri jobs. The free $5/month plan is enough.", "apify_api_…"], ["GMAIL_ADDRESS", "Gmail address", "Used to send outreach emails.", "you@gmail.com", false], ["GMAIL_APP_PASSWORD", "Gmail app password", "Create one at myaccount.google.com/apppasswords.", ""], ["TELEGRAM_BOT_TOKEN", "Telegram bot token", "From @BotFather. Needed for job alerts.", "123456789:AA…"]];
   let root, me, offs = [];
 
@@ -43,7 +43,8 @@
         ${field("roles", "Job titles to search", tagBox("roles", list("roles"), "e.g. python developer"), "Used for Naukri, Indeed and Internshala.")}
         ${field("linkedin_titles", "LinkedIn searches: job titles (up to 10)", tagBox("linkedin_titles", list("linkedin_titles")), "Also used for Wellfound.")}
         ${field("linkedin_queries", "Extra LinkedIn searches, one per line", `<textarea class="textarea" id="linkedin_queries" rows="3">${esc((s.linkedin_queries || []).join("\n"))}</textarea>`, "LinkedIn's OR / AND / “quotes” work. Up to 6.")}
-        ${field("locations", "Cities", tagBox("locations", list("locations"), "e.g. Pune, Remote"), "Empty = all of India. Each extra city adds LinkedIn searches.")}
+        ${field("accept_cities", "Only these cities (filter)", tagBox("accept_cities", list("accept_cities"), "e.g. Pune, Surat"), "Elsewhere / remote: only priority companies or a stated salary at or above the limit below; alert only. Empty = everywhere.")}${field("far_min_lpa", "Far away: lowest salary (LPA)", `<input class="input" type="number" id="far_min_lpa" value="${esc(s.far_min_lpa ?? 8)}">`)}
+        ${field("locations", "Search cities", tagBox("locations", list("locations"), "e.g. Pune, Remote"), "Empty = all of India. Each extra city adds LinkedIn searches.")}
         ${field("telegram_channels", "Telegram job channels", tagBox("telegram_channels", list("telegram_channels"), "channel name or t.me link"), "Public channels, free.")}
         ${field("off_stack", "Technologies you don't work with", tagBox("off_stack", list("off_stack")), "Jobs with these in the title are skipped for free.")}
         ${field("skills", "Skills", tagBox("skills", list("skills")), "Empty = read from your resume.")}
@@ -80,7 +81,7 @@
   }
   async function savePrefs() {
     const v = (id) => $("#" + id, root).value.trim(), lines = (id) => v(id).split("\n").map((x) => x.trim()).filter(Boolean);
-    const p = { summary: v("summary"), target_area: v("target_area"), headline: v("headline"), experience_years: Number(v("experience_years") || 0), reject_from_years: Math.max(1, Number(v("reject_from_years") || 1)), stretch_jobs: $("#stretch_jobs", root).checked, skilled_freshers: $("#skilled_freshers", root).checked, blocked_companies: lines("blocked_companies") };
+    const p = { summary: v("summary"), target_area: v("target_area"), headline: v("headline"), experience_years: Number(v("experience_years") || 0), reject_from_years: Math.max(1, Number(v("reject_from_years") || 1)), stretch_jobs: $("#stretch_jobs", root).checked, skilled_freshers: $("#skilled_freshers", root).checked, blocked_companies: lines("blocked_companies"), far_min_lpa: Number(v("far_min_lpa") || 0) };
     for (const k of LISTS) p[k] = tagVals(k); p.linkedin_titles = p.linkedin_titles.slice(0, 10); p.linkedin_queries = lines("linkedin_queries").slice(0, 6);
     p.off_stack = p.off_stack.map((w) => (/^[a-z]+$/i.test(w) ? w.toLowerCase() + " " : w.toLowerCase()));
     const b = $("#savePrefs", root); b.classList.add("busy");

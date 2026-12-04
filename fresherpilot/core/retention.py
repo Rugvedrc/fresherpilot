@@ -61,7 +61,7 @@ def run() -> dict[str, int]:
     for udir in (users_dir.iterdir() if users_dir.is_dir() else []):
         if not udir.is_dir():
             continue
-        for sub in ("failures", "site_shots"):
+        for sub in ("failures", "site_shots", "site_trace"):   # site_trace = flight recorder (applybot/trace.py)
             d = udir / sub
             if not d.is_dir():
                 continue

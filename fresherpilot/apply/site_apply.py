@@ -141,6 +141,43 @@ def status() -> dict[str, Any]:
         return {**STATE, "steps": STEPS[-25:], "queued": len(QUEUE), "queue": [{k: q[k] for k in ("uid", "title", "company", "ats")} for q in QUEUE[:20]]}
 
 
+def _host(url: str) -> str:
+    from urllib.parse import urlparse
+    return (urlparse(url).hostname or "").lower()
+
+
+def _signin_spent(url: str) -> bool:
+    """True when applybot's ledger (users/<id>/site_ledger.json) shows today's sign-in budget for the job's portal host is used up."""
+    import json as _json
+    from fresherpilot.core import users
+
+    host = _host(url)
+    try:
+        rows = _json.loads(users.path("site_ledger.json").read_text(encoding="utf-8"))
+        from applybot import brain
+        now = time.time()
+        return host != "" and sum(1 for t in rows.get(f"{host}|signin", []) if now - t < 86400) >= brain.LEDGER_CAPS.get("signin", 2)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wait_for_easy_apply() -> None:
+    """One application at a time (owner, Dec 4: "make sure it is one by one"). The extension runs its whole Easy Apply queue by itself, so a
+    company-site job waits until that run is over (or being started: start() queues site jobs BEFORE it marks the run as running, Dec 4
+    both ran at once). The extension's own watchdog ends a run that went silent, so this cannot wait forever; 3 h is a last-resort cap."""
+    from fresherpilot.apply import autoapply
+
+    time.sleep(3)   # start() is still setting its run up
+    t0 = time.time()
+    while time.time() - t0 < 3 * 3600:
+        st = autoapply.STATE
+        if not (st.get("running") or st.get("starting")):
+            return
+        with _lock:
+            STATE.update(running=False, current=None, note="waiting: the Easy Apply run goes first (one application at a time)")
+        time.sleep(5)
+
+
 def _work() -> None:
     from fresherpilot.core import power
 
@@ -149,6 +186,7 @@ def _work() -> None:
             with _lock:
                 STATE.update(running=False, current=None)
             power.wait_on()
+        _wait_for_easy_apply()
         with _lock:
             if not QUEUE:
                 STATE.update(running=False, current=None)
@@ -159,6 +197,11 @@ def _work() -> None:
         global _cancel
         with _lock:
             _cancel = False
+        if _signin_spent(item.get("url", "")):
+            # this portal's sign-in budget for today is gone (an earlier job failed to log in): opening the job now can only stop at the same
+            # wall and charge nothing new; it comes back tomorrow (attempts: signin_budget)
+            _finish(item, "needs_you", f"{_host(item.get('url', ''))}: today's sign-in budget is used up: not trying again before tomorrow")
+            continue
         try:
             status_, detail = _run_one(item)
         except Exception as exc:  # noqa: BLE001 — one job never stops the queue
@@ -174,7 +217,27 @@ def _work() -> None:
         time.sleep(0.3)
 
 
+def _close_lingering() -> None:
+    """Close every runner window still open from an earlier job (a "needs you" window stays open 15 min). Dec 4: a parked NTT DATA Workday
+    window held the runner's Chrome profile, so the NEXT job ran in a temporary profile without the saved portal logins, and the parked
+    window sat on a wrong page. The earlier job's result is already recorded; its window must not block the next one."""
+    import os
+    me = os.getpid()
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'scripts.apply_site' } | "
+                              "ForEach-Object { $_.ProcessId }"], capture_output=True, text=True, timeout=30).stdout
+        for pid in [int(x) for x in out.split() if x.strip().isdigit()]:
+            if pid != me:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+                print(f"[site] closed a runner window left open by an earlier job (pid {pid})")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[site] could not close earlier runner windows: {exc}")
+
+
 def _run_one(item: dict[str, Any]) -> tuple[str, str]:
+    if sys.platform == "win32":
+        _close_lingering()
     live = live_for(item["ats"])
     cmd = [sys.executable, "-u", "-m", "scripts.apply_site", "--url", item["url"], "--title", item["title"],
            "--company", item["company"], "--uid", item["uid"]] + (["--live"] if live else [])

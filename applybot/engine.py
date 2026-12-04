@@ -32,7 +32,7 @@ MAX_STEPS = 70
 MAX_SECONDS = 15 * 60
 
 
-_NOT_RESUME = re.compile(r"cover ?letter|transcript|portfolio|photo|picture|id proof|identity|certificate|marksheet|"
+_NOT_RESUME = re.compile(r"cover ?letter|transcript|portfolio|photo|picture|image|avatar|logo|id proof|identity|certificate|marksheet|"
                          r"mark sheet|passport|signature|writing sample|sample|recommendation|reference|salary slip|payslip", re.I)
 
 
@@ -78,6 +78,13 @@ class Run:
         from . import choose as _choose
         _choose.set_facts(profile)   # strings a cut-short answer can be widened to (the full institution name...)
         act.LEDGER = _choose.Ledger()
+        from . import trace as _trace
+        self.trace = _trace.Recorder(job.get("uid") or job.get("url", "job"), job)   # flight recorder: screen + belief + decisions per step
+        # THE LOOP (agent.py, Dec 5 2026): one decider on the browser's own tree for every application page. APPLYBOT_LOOP=0 = the old layers.
+        self.loop = os.environ.get("APPLYBOT_LOOP", "0") == "1"   # default ON after the mock + live dry-run checks
+        if self.loop:
+            from .agent import Agent
+            self.agent = Agent(self)
 
     # ------------------------------------------------------------------ helpers
     def log(self, msg: str) -> None:
@@ -97,10 +104,26 @@ class Run:
                 continue
         return out
 
+    SIDE_DOC = re.compile(r"privacy|legal|terms|cookie|polic(y|ies)|statement|notice|disclaimer|help|faq|\.pdf(\?|$)", re.I)
+
     def adopt_newest_page(self) -> None:
         pages = self._real_pages()
         if pages and pages[-1] != self.page:
-            self.page = pages[-1]
+            new = pages[-1]
+            # Dec 4 (NTT DATA, Workday Create Account): the click also opened the company's privacy statement in a new tab; the runner moved
+            # there and the application was lost. A document tab (privacy / terms / policy / PDF) is closed and the form page stays ours.
+            try:
+                url, title = new.url or "", new.title() or ""
+            except Exception:  # noqa: BLE001
+                url, title = new.url or "", ""
+            if self.page and not self.page.is_closed() and self.SIDE_DOC.search(url + " " + title):
+                self.log(f"a document opened in a new tab ({url[:70]}): closed it, staying on the application")
+                try:
+                    new.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            self.page = new
             self.log("switched to the new tab")
 
     COOKIE_NO = re.compile(r"^(dismiss|reject( all)?( non-?essential)?( cookies)?|decline( all)?( cookies)?|deny( all)?|only (necessary|essential)( cookies)?|(necessary|essential) (cookies )?only|continue without accepting|refuse( all)?|no,? thanks)$", re.I)
@@ -290,7 +313,10 @@ class Run:
     def _facts_blob(self) -> str:
         """What the candidate HAS done / is (personal, education, experience, links, resume text). Not job_preferences: cities he would work in
         are not places he has worked."""
-        return (json.dumps({k: self.profile.get(k) for k in ("personal", "education", "experience", "links")}, ensure_ascii=False)
+        # job preferences that are facts ABOUT him (notice period, CTC, relocation, authorization, sponsorship, availability) count too: the guard
+        # refused "Immediate" for a notice-period question (Dec 4 audit, CC&L). Preferred cities / work mode stay out (not places he has worked).
+        jp = {k: v for k, v in (self.profile.get("job_preferences") or {}).items() if k not in ("preferred_locations", "work_mode")}
+        return (json.dumps({k: self.profile.get(k) for k in ("personal", "education", "experience", "links")} | {"job_preferences": jp}, ensure_ascii=False)
                 + " " + ", ".join(form_only(self.profile)) + " " + str(self.profile.get("resume_text") or "")).lower()
 
     def _precheck_before_move(self) -> None:
@@ -427,6 +453,17 @@ class Run:
     _TRANSIENT = re.compile(r"closed|destroyed|navigat|detached|crash|timeout|net::|frame was", re.I)
 
     def run(self, resume: bool = False) -> tuple[str, str]:
+        res, err = None, ""
+        try:
+            res = self._run_recovering(resume)
+            return res
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+            raise
+        finally:
+            self.trace.finish(res, self.steps, err)
+
+    def _run_recovering(self, resume: bool = False) -> tuple[str, str]:
         """One application. A portal that closes a tab, redirects mid-click or reloads under us is NOT a failure: re-attach to the open page
         and continue from there (up to 4 times); only when the whole window is gone does the run end (needs_you: you closed it)."""
         recoveries = 0
@@ -466,7 +503,7 @@ class Run:
         if err:
             return "failed", "Couldn't open the apply link"
         last, same = "", 0
-        for step in range(MAX_STEPS):
+        for step in range(MAX_STEPS if not self.loop else 110):
             if time.time() - self.t0 > MAX_SECONDS:
                 return "needs_you", "Took too long, finish it by hand"
             self.settle()
@@ -474,6 +511,9 @@ class Run:
                 cloud.alive(self.job["id"])
             snap = snapshot(self.page)
             kind = classify(snap)
+            from . import trace as _trace
+            snap["aria"] = _trace.aria(self.page)   # the browser's own view of the page: recorder + AI on stuck pages (a flat snapshot loses grouping/state)
+            self.trace.step(self.page, snap, kind, self.steps)
             if re.search(r"(^|\.)accounts\.google\.|appleid\.apple\.com|(^|\.)facebook\.com$|(^|\.)login\.microsoftonline\.com$", snap["host"]) and not getattr(self, "_in_google", False):
                 # a social-login page outside the Google flow (a timed-out attempt left us there): never fill, never "create an account" on it
                 self.log(f"on {snap['host']} outside a sign-in flow: going back to the job")
@@ -501,13 +541,17 @@ class Run:
                 brain.ledger_clear(self._signin_pending, "signin")   # the login worked: it must not count against tomorrow's budget
                 self._signin_pending = None
             key = kind + "|" + state_key(snap)
-            if not getattr(self, "busy", False):
-                sig_now = kind + "|" + snap["host"] + "|" + ",".join(sorted({re.sub(r"[^a-z]", "", f["label"].lower())[:24] for f in snap["fields"]}))
+            if not getattr(self, "busy", False) and not self.loop:   # the loop has ONE stall detector of its own (agent.Agent: observe.signature)
+                # the KEY includes how much is answered (filled fields, ticked boxes, pressed toggles): a one-page form being filled step by step is
+                # progress, not a loop (Dec 4: OpenAI's Ashby form was killed at 68 s right after its Yes got selected)
+                answered = sum(1 for f in snap["fields"] if f.get("value") or f.get("checked")) + sum(1 for b in snap["buttons"] if b.get("pressed"))
+                sig_now = kind + "|" + snap["host"] + "|" + ",".join(sorted({re.sub(r"[^a-z]", "", f["label"].lower())[:24] for f in snap["fields"]})) + f"|{answered}"
                 seen_sigs = self.__dict__.setdefault("_sigs", {})
                 rec_sig = seen_sigs.setdefault(sig_now, [time.time(), 0])
                 rec_sig[1] += 1
                 # the same page structure again and again (rows added, values changing: state_key sees "progress"): ~14 looks or 4 min = no progress
-                if rec_sig[1] >= 14 or (rec_sig[1] >= 6 and time.time() - rec_sig[0] > 240):
+                # Dec 4 audit: killed runs were loops repeating one action for 5-12 min (Zensar 871 s / 48 AI calls): stop after 8 looks / 150 s
+                if rec_sig[1] >= 8 or (rec_sig[1] >= 5 and time.time() - rec_sig[0] > 150):
                     try:   # LAYER 4 first: the vision model looks once more before giving up
                         rv = self.vision_rescue(snap, kind, f"the same {kind} page after {rec_sig[1]} looks")
                     except Stuck as e:
@@ -528,10 +572,12 @@ class Run:
                 rec = getattr(self, "_plan_rec", None)
                 if rec:   # the page the plan was made on moved on without errors: remember the plan; a cached plan that did not work is deleted
                     self._plan_rec = None
-                    if moved and not snap["errors"]:
+                    # learned only when the page really went FORWARD (a recognised next page), never when a modal merely closed or the run
+                    # landed on an unknown page (Dec 4 DataArt: a failed 'Send' was learned and replayed)
+                    if moved and not snap["errors"] and kind not in ("unknown", "job_detail", "closed", "blocked", "captcha"):
                         plancache.learn(rec)
                     elif rec.get("from_cache"):
-                        plancache.forget(rec["host"], rec["sig"])
+                        plancache.forget(rec["host"], rec["sig"], rec.get("fam_sig", ""))
                         self.log("the cached plan did not work on this page: deleted, the AI takes over")
             self._prev = (f"{kind} | {snap['title'][:40]}", key)
             self.mem["facts"]["last_page"] = f"{kind} @ {snap['host']}"
@@ -552,6 +598,14 @@ class Run:
                      + (" | ERR: " + " ; ".join(e[:90] for e in snap["errors"][:3]) if snap["errors"] else "")
                      + (" | EMPTY-REQ: " + ", ".join(x["label"][:28] for x in snap["fields"] if x["required"] and not x["value"] and x["kind"] not in ("file", "checkbox"))[:200]
                         if any(x["required"] and not x["value"] and x["kind"] not in ("file", "checkbox") for x in snap["fields"]) else ""))
+            if self.loop and kind in ("form", "unknown", "job_detail"):   # no ladder of other deciders: the agent escalates by itself
+                try:
+                    res = self.handle(kind, snap, same)
+                except Stuck as e:
+                    return "needs_you", f"Stuck: {e}"
+                if res:
+                    return self.verify(res)
+                continue
             cloud.hard = bool(same >= 1 or snap["errors"] or getattr(self, "_refused", False))   # a page that did not move / a refused plan: the strong model; otherwise the fast one
             if same >= 2 and not getattr(self, "required_only", False):
                 self.required_only = True   # last resort before giving up: only COMPULSORY fields (owner, Nov 20); optional ones can be what blocks the page
@@ -617,6 +671,17 @@ class Run:
         return len(parts) <= 1 and not re.search(r"/(job|jobs|apply|application|requisition)/", urlparse(url).path, re.I)
 
     def handle(self, kind: str, snap: dict, same: int) -> tuple[str, str] | None:
+        if self.loop and kind in ("form", "unknown", "job_detail"):
+            if kind == "job_detail":
+                self.seen_job = True
+                if PORTAL.search(snap["host"]) and not getattr(self, "_left_portal", False):
+                    return self.do_job_detail(snap)   # LinkedIn / Naukri / Indeed... job page: Easy Apply goes to the extension, company link is followed
+            from . import workday
+            if workday.is_workday(snap.get("host", "")):
+                r = workday.chooser(self, snap)   # Workday's sign-in chooser: Google once, else e-mail (no AI)
+                if r != "no":
+                    return r
+            return self.agent.turn(snap, kind)
         if kind == "job_detail":
             self.seen_job = True
         elif getattr(self, "seen_job", False) and kind in ("form", "unknown", "job_detail") and self._portal_home(snap["url"])                 and re.search(r"/job/|/apply", self.job.get("url", ""))                 and (snap["fields"] or snap["buttons"]) and not getattr(self, "busy", False) and not (kind == "form" and len([f for f in snap["fields"] if f["label"].strip() or f["kind"] == "file"]) >= 3)                 and not re.search(r"job_application|application_id|/application|apply", snap["url"], re.I):   # a real form (SuccessFactors keeps it on a one-segment URL) is never "closed"
@@ -1293,6 +1358,18 @@ class Run:
             pass
 
     def _same_job(self, snap: dict) -> bool:
+        """Checked once per run on a page that shows the job; a confirmed job stays confirmed (Dec 4 audit: the guard stopped runs on the sign-up
+        and candidate-profile pages that follow the job page, which name no job at all: EZiL, Ascendion, Desirous)."""
+        if getattr(self, "_job_ok", False):
+            return True
+        if classify(snap) in ("signin", "create_account", "otp", "verify_email"):
+            return True   # account pages carry no job to compare with
+        ok = self._same_job_check(snap)
+        if ok:
+            self._job_ok = True
+        return ok
+
+    def _same_job_check(self, snap: dict) -> bool:
         """False when the page is clearly ANOTHER job (Micron Nov 18: 'Staff Design Engineer, DRAM' instead of 'Engineer, Data Science'; NTT DATA Business
         Solutions Nov 23: the portal showed 'Account Manager (w/m/d)' in Germany instead of the Hyderabad AI/ML role). Reads the WHOLE page (a dialog
         hides the rest from the snapshot text). The requisition number, when the title has one, must appear; otherwise at least 70 % of the title's words."""
@@ -1366,9 +1443,8 @@ class Run:
 
         if not vision.available():
             return None
-        if getattr(self, "_final_pressed", 0):
-            self.log("vision: not used after the final Submit (the confirmation check decides)")
-            return None
+        # Dec 4 audit: a latch here turned vision off for good after ANY submit-like click, even one that only produced validation errors; it was the
+        # last log line of 3 of 4 "no progress" runs. A page that still shows the form after Submit is a page to look at.
         st = self.__dict__.setdefault("_vx", {"n": 0, "t0": None, "fails": 0})
         if not vision.budget_left(st):
             return None
@@ -1773,9 +1849,11 @@ class Run:
         if self.ai_steps >= 30:
             return None
         self.ai_steps += 1
-        from .answers import compact_profile
+        from .plan import facts_text
 
-        act_ = brain.decide(self.ai, self.job, compact_profile(self.profile), self.mem, snap)
+        # ONE fact set for every AI path (Dec 4 audit: this fallback got a shorter profile without DOB / gender / address / resume and
+        # asked the owner for facts the planner had)
+        act_ = brain.decide(self.ai, self.job, facts_text(self.profile, 3500), self.mem, snap)
         if not act_:
             return None
         if act_.get("action") == "ask_owner":

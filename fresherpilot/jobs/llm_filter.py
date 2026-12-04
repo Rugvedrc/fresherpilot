@@ -357,7 +357,8 @@ def prune(keep: set[str]) -> dict[str, Any]:
         return {"pruned": 0, "kept": len(keep)}
     with _lock:
         data = _load_cache()
-        old = {k: v for k, v in data.items() if k not in keep}
+        # facts are stored under the job key, skill fit and instructions under "<kind>::<version>::<job key>" (Dec 3: those were thrown out for live jobs)
+        old = {k: v for k, v in data.items() if k.rsplit("::", 1)[-1] not in keep}
         if len(old) < 500:
             return {"pruned": 0, "kept": len(data)}
         d = users.path("archive")
@@ -366,7 +367,7 @@ def prune(keep: set[str]) -> dict[str, Any]:
         prev = orjson.loads(gzip.decompress(out.read_bytes())) if out.exists() else {}
         prev.update(old)
         out.write_bytes(gzip.compress(orjson.dumps(prev)))
-        live = {k: v for k, v in data.items() if k in keep}
+        live = {k: v for k, v in data.items() if k not in old}
         p = _cache_path()
         users.write_atomic(p, orjson.dumps(live).decode("utf-8"))
         _caches[str(p)] = (_mtime(), live)
@@ -594,6 +595,19 @@ def _log_usage(step: str, model: str, response: Any, key: str = "groq1") -> None
         pass
 
 
+def _log_fail(step: str, model: str, key: str, reason: str, messages: list[dict[str, Any]] | None = None) -> None:
+    """A call that did NOT return an answer (request too large, timeout, bad JSON, server error): one line with the prompt size, so slow or failed
+    pages can be explained afterwards (Dec 4 audit: failures were invisible, only successful calls were logged)."""
+    try:
+        size = sum(len(str(m.get("content") or "")) for m in (messages or []))
+        rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "step": step, "model": model, "key": key, "failed": str(reason)[:160],
+               "in_chars": size, "in_est": size // 4}
+        with _lock, _usage_path().open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def usage_today() -> dict[str, Any]:
     """Tokens used today, per step and per model."""
     today = time.strftime("%Y-%m-%d")
@@ -605,7 +619,7 @@ def usage_today() -> dict[str, Any]:
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not r.get("at", "").startswith(today):
+            if not r.get("at", "").startswith(today) or r.get("failed"):
                 continue
             st = steps.setdefault(r["step"], {"calls": 0, "in": 0, "out": 0, "total": 0})
             st["calls"] += 1
@@ -726,11 +740,20 @@ def _create_one(client, provider: str, label: str, messages: list[dict[str, str]
                 if "per day" in msg or "(TPD)" in msg or "(RPD)" in msg:
                     _exhausted[_quota_key(model, label)] = time.time()
                     break  # next model (then the next key)
+                if "too large" in msg.lower():
+                    _log_fail(name, model, label, "request too large", messages)
                 if "too large" not in msg.lower():  # a request bigger than the minute's limit never fits: no waiting
                     # per-minute limit: let another key / model take it instead of waiting here
                     _cool[_quota_key(model, label)] = time.time() + min(_wait_seconds(msg) + 1, 70)
                 break
             except BadRequestError as exc:
+                if re.search(r"validate json|json_validate_failed|failed to generate json|tool_use_failed|output_parse_failed", str(exc), re.I):
+                    # the model's reply did not fit the schema (Dec 4: one such reply skipped a KPIT job as "internal error"):
+                    # ask once more, then the next model / key answers. A bad reply is never the job's fault.
+                    if _attempt == 0:
+                        continue
+                    _log_fail(name, model, label, "reply did not fit the JSON schema", messages)
+                    break
                 if "response_format" in str(exc) or "json_schema" in str(exc):
                     kwargs.update(_plain_json(messages, schema))  # no strict schema support: plain JSON
                     continue
@@ -761,6 +784,7 @@ def _create_nvidia(client, label: str, model: str, messages: list[dict[str, str]
             try:
                 json.loads(content)
             except json.JSONDecodeError:
+                _log_fail(name, model, label, "reply was not JSON", messages)
                 return None
             if _empty_answer(content, name):
                 return None
@@ -775,9 +799,11 @@ def _create_nvidia(client, label: str, model: str, messages: list[dict[str, str]
                 continue
             if code in (401, 402, 403, 404, 410) or code >= 500:  # 410 = model retired
                 _exhausted[_quota_key(model, label)] = time.time()
+                _log_fail(name, model, label, f"HTTP {code}", messages)
                 return None
             if not code:  # timeout / connection error: the model is overloaded, skip it for a while
                 _cool[_quota_key(model, label)] = time.time() + NVIDIA_SKIP_FOR
+                _log_fail(name, model, label, f"timeout / connection ({type(exc).__name__})", messages)
                 return None
             raise
     return None

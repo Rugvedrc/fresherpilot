@@ -314,7 +314,51 @@ def _generic(run, snap: dict, skip: set[str]) -> int:
     return n
 
 
-def step(run, snap: dict):
+def fill_known(run, snap: dict) -> str:
+    """CODE-ONLY filling for the agent loop (agent.py): what the profile answers for sure is typed (Workday work / education / links /
+    skills blocks, then the answer bank on every portal) and a clearly named resume slot gets the resume. It NEVER presses Next / Submit /
+    Apply (the decider does that after reading the page). Returns 'added' (an Add click drew a new block: look again), 'filled' or ''."""
+    acted = 0
+    skip: set[str] = set()
+    if handles(snap):
+        for fn in (_fill_work, _fill_education):
+            r = fn(run, snap)
+            if r == "added":
+                return "added"
+            acted += r == "filled"
+        for g in _groups(snap, "jobTitle", _WORK_FIELD) + _groups(snap, "schoolName", _EDU_FIELD):
+            skip |= {f["id"] for f in g}
+        acted += bool(_fill_links(run, snap))
+        sk_ids, sk_n = _fill_skills(run, snap)
+        skip |= sk_ids
+        acted += sk_n
+        skip |= {f["id"] for f in snap["fields"] if (f.get("name") or "") in ("url", "linkedInAccount")}
+    acted += _generic(run, snap, skip)
+    for f in snap["fields"]:   # a slot NAMED resume / CV (never an unnamed or photo box: the decider chooses those)
+        name = f"{f.get('heading') or ''} {f.get('label') or ''} {f.get('name') or ''}"
+        if (f["kind"] == "file" and not f["value"] and re.search(r"resume|\bcv\b|curriculum", name, re.I)
+                and not re.search(r"cover|photo|image|picture|transcript", name, re.I) and not run._file_done(f) and not run._resume_listed(snap)):
+            try:
+                ok = act.upload(run.page, locate(snap, f["id"]), run.resume)
+            except Exception:  # noqa: BLE001
+                ok = False
+            if ok:
+                run._uploaded = getattr(run, "_uploaded", set()) | {(f["label"] or f["name"]).strip().lower()}
+                run.log(f"resume uploaded by code ({(f['label'] or 'file')[:30]})")
+                run.page.wait_for_timeout(2000)
+                acted += 1
+            break
+    return "filled" if acted else ""
+
+
+def chooser(run, snap: dict):
+    """Workday's sign-in chooser / bare landing page (no AI): Google first once, else 'Sign in with email'. Returns None when it acted,
+    'no' when the page is not one of these."""
+    r = step(run, snap, chooser_only=True)
+    return "no" if r == "ai" else r
+
+
+def step(run, snap: dict, chooser_only: bool = False):
     # Workday's sign-in chooser ("Sign in with Apple / Google / LinkedIn / email"): always the e-mail one, no AI call and no "still loading" wait
     if is_workday(snap.get("host", "")) and not [f for f in snap["fields"] if f["label"].strip() and f["kind"] != "combo"]:
         em = next((b for b in snap["buttons"] if re.match(r"^sign in with email$|^continue with email$", b["text"].strip(), re.I) and not b["disabled"]), None)
@@ -339,7 +383,7 @@ def step(run, snap: dict):
         run.log(f"workday: the sign-in options are not drawn yet, waiting ({run._wd_draw_waits}/6)")
         run.page.wait_for_timeout(2500)
         return None
-    if not handles(snap):
+    if chooser_only or not handles(snap):
         return "ai"
     seen = run.__dict__.setdefault("_wd_state", {})
     key = snap.get("title", "")[:30] + "|" + str(len(snap["fields"]))
@@ -423,17 +467,8 @@ def _move_or_ai(run):
     if missing or sn["errors"]:
         run.log("workday: " + (", ".join(f["label"][:28] for f in missing[:4]) or "an error") + " still open: the AI looks at this page")
         return "ai"
-    btns = [b for b in sn["buttons"] if not b["disabled"] and not b["link"]]
-    final = next((b for b in btns if FINAL.match(b["text"].strip())), None)
-    nxt = next((b for b in btns if NEXT.match(b["text"].strip())), None)
-    target = final or nxt
-    if not target:
-        return "ai"
-    if final and run.dry:
-        return "needs_you", "DRY RUN: everything filled, stopped before the final Submit"
+    # Dec 4 audit: this used to PRESS Submit / Next by itself whenever no required FIELD was empty. It submitted a "Join Our Talent Community"
+    # form (ICON) and a talent-profile form (Genpact) no model had read, and pressed OpenAI's Submit with two Yes/No pill questions unanswered
+    # (pills are buttons, not fields). Code fills what it knows; the decision to move on is the AI's, made after reading the page.
     run._precheck_before_move()
-    sn = snapshot(run.page)
-    t2 = next((b for b in sn["buttons"] if b["text"].strip() == target["text"].strip() and not b["disabled"]), target)
-    run.press(sn, t2)
-    run.settle(700)
-    return None
+    return "ai"

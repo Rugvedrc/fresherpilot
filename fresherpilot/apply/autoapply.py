@@ -93,7 +93,7 @@ def load_prefs() -> dict[str, Any]:
     except (OSError, ValueError):
         data = {}
     out = {"never": data.get("never") or {}, "blocked": data.get("blocked") or [], "fails": data.get("fails") or {},
-           "live_easy": bool(data.get("live_easy", False))}
+           "live_easy": bool(data.get("live_easy", False)), "google_account": str(data.get("google_account") or "")}
     _PREFS_MEMO[str(p)] = (m, out)
     return copy.deepcopy(out)
 
@@ -234,6 +234,7 @@ def eligible_jobs(include_with_instructions: bool = False, force: set[str] | Non
     email_only = emailed_only()
     prefs = load_prefs()
     never_keys = {k for e in prefs["never"].values() for k in (e.get("keys") or [])} | set(prefs["never"])
+    from fresherpilot.core import users as _users
     blocked = {c.lower() for c in prefs["blocked"]}
     out = []
     # only = the uids asked for (one job by link): clean just those, not all ~27k jobs (that was 15 s of the start)
@@ -270,8 +271,11 @@ def eligible_jobs(include_with_instructions: bool = False, force: set[str] | Non
             continue
         if llm_filter.blocked_company(job.get("company", "")):  # the Settings blocklist
             continue
-        from fresherpilot.jobs.apify_jobs import in_wanted_location
-        if not in_wanted_location(job):  # e.g. "United States, Remote": can't be applied to from India
+        from fresherpilot.jobs.apify_jobs import in_wanted_location, location_lane
+        if uid not in (force or ()) and not in_wanted_location(job):  # e.g. "United States, Remote": can't be applied to from India
+            continue
+        job["far"] = bool(_users.prefs().get("accept_cities")) and location_lane(job) == "far"
+        if job["far"] and not only and uid not in (force or ()):  # far-away exceptions are alerts: applied to only when you pick the job
             continue
         if uid in never_keys or (never_keys and any(k in never_keys for k in _jd_keys(job))):
             continue
@@ -498,6 +502,11 @@ def preflight_closed(jobs: list[dict[str, Any]], budget_s: float = 20.0) -> list
                            {"title": j.get("title"), "company": _company(j), "source": "LinkedIn", "jd_keys": _jd_keys(j)})
             closed.add(j["uid"])
     return [j for j in jobs if j["uid"] not in closed]
+
+
+# the boards and their sister sites: never "the company's own page"
+_BOARD_FAMILY = re.compile(r"naukri|infoedge|jeevansathi|99acres|shiksha|naukrigulf|linkedin\.com|indeed\.|glassdoor|foundit|monster|internshala|wellfound|"
+                           r"google\.|facebook|twitter|x\.com|instagram|youtube|apple\.com/app|play\.google", re.I)
 
 
 def handoff_to_site(job: dict[str, Any], landed_url: str) -> str:
@@ -738,7 +747,9 @@ def _start(uids: list[str] | None, max_jobs: int = 0, sources: list[str] | None 
         users.thread(_send_application_emails, emails, False)  # the browser queue always has these jobs too  # runs as this user (keys, Gmail, profile)
     elif not browser:
         report("finished", None)
-    payload = {"queue": browser, "settings": SETTINGS, "mode": STATE["mode"], "run_id": STATE["run_id"], "site_jobs": site_jobs}
+    # google_account (autoapply_prefs, local file): the Google account Forms / Gmail pages open with (owner, Dec 4: not the first signed-in one)
+    payload = {"queue": browser, "settings": {**SETTINGS, "google_account": str(load_prefs().get("google_account") or "")},
+               "mode": STATE["mode"], "run_id": STATE["run_id"], "site_jobs": site_jobs}
     with _lock:
         STATE["pending"], STATE["started_at"] = payload, time.time()
     return payload
@@ -904,6 +915,10 @@ def live_tick() -> None:
     if now < LIVE["paused_until"]:
         LIVE["note"] = "paused after Stop"
         return
+    from fresherpilot.apply import site_apply
+    if site_apply.STATE.get("running"):   # one application at a time (owner, Dec 4): a company-site job is open
+        LIVE["note"] = "waiting: a company-site job is running"
+        return
     with _lock:
         if STATE["running"] or STATE.get("starting"):
             LIVE["note"] = "applying"
@@ -933,7 +948,7 @@ def live_tick() -> None:
         LIVE["note"] = "watching: no new jobs"
         return
     # Easy Apply (the extension) AND company-site jobs (the Playwright runner: start() hands each to the right lane): both as soon as they appear
-    jobs = [j for j in eligible_jobs(only=set(recent)) if apply_mode(j) in ("easy", "site")
+    jobs = [j for j in eligible_jobs(only=set(recent)) if apply_mode(j) in ("easy", "site") and not j.get("far")
             and str(j.get("posted_days") if j.get("posted_days") not in (None, "") else 0).isdigit() and int(j.get("posted_days") or 0) <= 1]
     if not jobs:
         LIVE["note"] = "watching: no new jobs to apply to"
@@ -1057,9 +1072,20 @@ def take_pending() -> dict[str, Any] | None:
         p = STATE.get("pending")
         if not (STATE["running"] and p):
             return None
+        if _site_busy():   # one application at a time (owner, Dec 4): the browser run starts when the company-site job is done
+            STATE["started_at"] = time.time()   # the "nobody picked it up" watchdog must not end a run that is only waiting its turn
+            return None
         STATE["pending"] = None
         STATE["ext_seen"] = time.time()
         return p
+
+
+def _site_busy() -> bool:
+    try:
+        from fresherpilot.apply import site_apply
+        return bool(site_apply.STATE.get("running"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 NOBODY_PICKED_UP_S = 150   # a run no browser picked up: Chrome closed / extension missing -> end it, don't hang
@@ -1152,7 +1178,9 @@ NEVER_CLICK = re.compile(
     r"^\s*save\s*(job)?\s*$|^undo\b|follow|share|message|dismiss|discard|cancel|premium|sign ?(out|in|up)|log ?(out|in)|"
     r"create (an )?account|register|continue with (google|linkedin|facebook|apple)|"
     r"not interested|not for me|hide( this)?( job)?|report( this)?( job)?|block|withdraw( application)?|delete( application)?|"   # Indeed's "Not interested" was pressed by the AI on a job page (Nov 23): never touch these
-    r"save and (close|exit)|save (application )?progress|don'?t save|save (for|as) (later|draft)|preview what the employer|show more jobs",   # Nov 26: Indeed review page -> "Save and close" / "Don't save" left the application and the AI browsed the job feed
+    r"privacy|terms (of|and) (use|service|conditions)|terms ?& ?conditions|cookie|legal notice|\bpolic(y|ies)\b|accommodat|accessibility|equal (employment )?opportunit|\beeo\b|know (more|about)|learn more|read more|\bhelp\b|\bfaq|about us|disclaimer|data protection|gdpr|candidate (data|privacy)|fraud|scam|recruitment fraud|contact us|careers? home|our (culture|values|benefits)|life at |"   # informational links (Dec 4)
+    r"save and (close|exit)|save (application )?progress|don'?t save|save (for|as) (later|draft)|preview what the employer|show more jobs|"
+    r"(view|watch|see) (a |an )?(short )?(ad|advert|video ad)|site-?wide access|unlock (the )?(content|access|page|link)|rewarded ad|ad to (continue|unlock)|skip ad|explore (all )?jobs|browse (all )?jobs|search (for )?jobs|view all jobs",   # Dec 4: "View a short ad" (KPIT blog), "Explore all jobs" (Wellfound 404)   # Nov 26: Indeed review page -> "Save and close" / "Don't save" left the application and the AI browsed the job feed
     re.I,
 )
 # Buttons that only move an application forward (used for the no-AI shortcut).
@@ -1393,7 +1421,7 @@ VISION_MAX = 6
 # A skip that is about the PAGE (nothing found / disabled / unclear), not about the JOB (closed, years, location, already applied).
 _STUCK_SKIP = re.compile(r"no (visible|clickable|safe|usable|apply|submit|next|forward)|can ?not|can't|unable|not (visible|found|present|clickable|available on the page)|"
                          r"disabled|missing|unclear|stuck|error|nothing changed|no progress|no button|no element", re.I)
-_JOB_SKIP = re.compile(r"closed|expired|no longer|not accepting|eligib|years|experience required|location|relocat|already applied|external|company'?s? (own )?website|"
+_JOB_SKIP = re.compile(r"\b404\b|page not found|job not found|not found|no longer exists|does not exist|removed|closed|expired|no longer|not accepting|eligib|years|experience required|location|relocat|already applied|external|company'?s? (own )?website|"
                        r"limit|captcha|sign ?in|log ?in|account", re.I)
 
 
@@ -1443,6 +1471,23 @@ def _decide(body: dict[str, Any]) -> dict[str, Any]:
                                                                       (it.get("text") or it.get("label") or ""), re.I)]
         if go and not submitted and not any("company site button" in str(h) for h in history):
             return {"action": "click", "key": go[0]["key"], "reason": "company site button: going to the company's page (the site runner takes it there)"}
+        # the click did not land on the company page (Naukri's showAcp page stays): take the company link from the page, else from Naukri's job
+        # data, and hand the job to the company-site runner (Dec 4: 2 Knowledgesprint jobs in a row were skipped here)
+        job0 = body.get("job") or {}
+        link = ""
+        if job_src == "Naukri" and job0.get("uid"):   # the job's own data first: the page also links Naukri's parent company (careers.infoedge.com)
+            from fresherpilot.jobs import free_boards
+            link = free_boards.naukri_company_link(str(job0["uid"]).split(":", 1)[-1])
+        if not link:   # a link ON the page, only when it names the employer (never the board's own family of sites / footer links)
+            words = [w for w in re.findall(r"[a-z]{4,}", str(job0.get("company") or "").lower()) if w not in ("technologies", "technology", "solutions", "private", "limited", "india", "services", "global", "software")]
+            link = next((it.get("href") for it in (snap.get("items") or []) if re.match(r"https?://", it.get("href") or "")
+                         and not _BOARD_FAMILY.search(it.get("href") or "")
+                         and any(w in (it.get("href") or "").lower() for w in words)), "")
+        if link and job0.get("uid"):
+            ats = handoff_to_site(job0, link)
+            if ats and not ats.startswith("!"):
+                return {"action": "skip", "key": "",
+                        "reason": f"handed to the local Playwright runner ({ats}): the company's own page {link[:80]}"}
         return {"action": "skip", "key": "", "code": "external_redirect",
                 "reason": f"{job_src or 'The board'} sends this job to the company's own website: it is a company-site job, not an Easy Apply"}
 

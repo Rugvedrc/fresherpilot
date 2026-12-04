@@ -656,6 +656,27 @@ CONSENT = re.compile(
 )
 
 
+def _records_own_email(label: str, profile: dict[str, Any]) -> bool:
+    mine = {str((profile.get("personal") or {}).get("email") or "").lower()}
+    try:   # the Google account Forms open with (autoapply_prefs google_account) is the owner's too
+        from fresherpilot.apply import autoapply
+        mine.add(str(autoapply.load_prefs().get("google_account") or "").lower())
+    except Exception:  # noqa: BLE001
+        pass
+    mine.discard("")
+    lab = (label or "").lower()
+    return any(m in lab for m in mine) and bool(re.search(r"\brecord\b.{0,120}\bemail\b.{0,60}\b(response|answers?)\b|include.{0,40}\bemail\b.{0,40}\bresponse\b", lab))
+
+
+APPLY_CONSENT = re.compile(r"privacy (policy|notice|statement)|terms (and|&) conditions|terms of (use|service)|\bterms\b|processing of (my )?(personal )?data|"
+                           r"(store|process|use) my (personal )?(data|information)|data protection|gdpr|"
+                           r"(information|details|statements?) (provided|given|submitted)?.{0,30}(true|correct|accurate|complete)|"
+                           r"i (have )?read and (agree|accept|understood)|i agree|i accept|i consent|i acknowledge|i certify|i declare", re.I)
+# never auto-accepted: things with consequences beyond this application
+NOT_APPLY_CONSENT = re.compile(r"background (check|verification)|credit check|drug (test|screen)|bond|non.?compete|relocat|salary deduction|"
+                               r"arbitration|share (my )?(data|profile|information) with (third|other|partner)|sms|whatsapp|text messages|call me", re.I)
+
+
 def _phone_for(field: dict[str, Any], profile: dict[str, Any]) -> str:
     """Full "+91 98..." unless the field only fits the 10-digit number."""
     p = profile["personal"]
@@ -756,6 +777,7 @@ def autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str,
     by_id = {f["id"]: f for f in fields}
     profile = load_profile()
     decline = re.compile(r"prefer not|decline|don.?t wish|do not wish|not (to )?(say|disclose|answer)|rather not", re.I)
+    has_last = any(re.search(r"\b(last|sur|family) ?name\b|\bsurname\b", str(f.get("label") or ""), re.I) for f in fields)   # the form has its own last-name box
     for a in answers_out:
         f = by_id.get(a["id"], {})
         # Never guess personal identity: unset gender/caste/religion -> "prefer not to say" (or blank).
@@ -770,8 +792,22 @@ def autofill(fields: list[dict[str, Any]], job_context: str = "", job: dict[str,
             a["alts"] = _alts(a["value"])  # typeahead dropdown: the extension tries these wordings too
         label = f"{f.get('label', '')} {' '.join(f.get('options') or [])}"
         if f.get("type") == "checkbox" and CONSENT.search(label) and not re.search(r"newsletter|marketing|promotional|job alerts", label, re.I):
-            a.update(value="", needs_review=True, note="agreement: decide yourself")
+            if APPLY_CONSENT.search(label) and not NOT_APPLY_CONSENT.search(label):
+                # The application's own privacy / terms / data-processing / "my information is true" box (owner: accept them, the runner already
+                # does; Dec 4 InfoCepts: left unticked, Submit pressed 4 times with no effect and the job was set aside)
+                a.update(value="true", needs_review=False, source="profile", note="application consent accepted")
+            else:
+                a.update(value="", needs_review=True, note="agreement: decide yourself")
+        if f.get("type") == "checkbox" and _records_own_email(f.get("label", ""), profile):
+            # Google Forms "Record <email> as the email to be included with my response": a REQUIRED box that only sends the candidate's own
+            # e-mail with the answers. Answered "false" by the AI, the form refused to submit (Dec 4, Deployment Engineer: set aside).
+            a.update(value="true", needs_review=False, source="profile")
         label_n = _norm(f.get("label", ""))
+        if has_last and a.get("source") == "profile" and re.fullmatch(r"(your )?name\*?|name of (the )?(candidate|applicant)|candidate name|applicant name", label_n):
+            # "Name" next to a separate "Last Name" / "Surname" box = the FIRST name (Dec 4, InfoCepts: the full name went into "Name")
+            first = str((profile.get("personal") or {}).get("first_name") or "").strip()
+            if first:
+                a["value"] = first
         if (a.get("source") == "profile" and re.search(r"phone|mobile|contact number|whatsapp|cell", label_n)
                 and not re.search(r"code|extension|type", label_n) and f.get("type") not in ("select", "radio", "combobox")):
             a["value"] = _phone_for(f, profile)

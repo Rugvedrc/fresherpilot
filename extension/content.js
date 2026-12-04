@@ -60,8 +60,18 @@
   }
 
   // Radios/checkboxes are often hidden behind styled labels: visible if they or their label are.
+  // A date-picker box is often readOnly (typing is meant to go through its calendar), but its value can be set and most pickers read it
+  // back (Dec 4, InfoCepts: Date of Birth was skipped as readOnly, the eyes clicked the calendar 3 times and the job was set aside).
+  function isDateBox(el) {
+    if (el.tagName !== "INPUT") return false;
+    if (/^(date|datetime-local|month)$/i.test(el.type || "")) return true;
+    const hint = [el.placeholder, el.name, el.id, el.getAttribute("aria-label"), el.className,
+      ...(el.labels ? [...el.labels].map((l) => l.innerText) : [])].join(" ");
+    return /\b(date|dob|birth|d\.?o\.?b)\b|dd[\/\-.]mm|mm[\/\-.]dd|yyyy|datepicker|date-picker/i.test(hint);
+  }
   function isUsable(el) {
-    if (el.disabled || el.readOnly) return false;
+    if (el.disabled) return false;
+    if (el.readOnly && !isDateBox(el)) return false;
     if (el.type === "file") return true;
     if (isVisible(el)) return true;
     if ((el.type === "radio" || el.type === "checkbox") && el.labels) return [...el.labels].some(isVisible);
@@ -126,11 +136,20 @@
   function chatQuestion(el) {
     const box = el.closest('[class*="chatbot" i], [class*="chat-bot" i], [class*="Drawer" i] [class*="chat" i], [id*="chatbot" i]');
     if (!box) return "";
-    const msgs = [...box.querySelectorAll('[class*="botMsg" i], [class*="bot-msg" i], [class*="botItem" i], [class*="bot_msg" i], [class*="msg" i][class*="bot" i]')]
-      .filter((m) => isVisible(m) && clean(m.innerText).length > 3 && !m.contains(el));
-    if (msgs.length) return clean(msgs[msgs.length - 1].innerText).slice(0, 300);
+    // Dec 4: Naukri can draw the newest question in the SAME bubble as the answer box; skipping bubbles that hold the box left the greeting
+    // ("Hi ..., kindly answer all the recruiter's questions") as "the question" and the job was set aside. The newest bubble wins (its own
+    // text minus the box), and the greeting is never a question.
+    const GREETING = /thank you for showing interest|kindly answer all the recruiter|answer all the recruiter.s questions/i;
+    const all = [...box.querySelectorAll('[class*="botMsg" i], [class*="bot-msg" i], [class*="botItem" i], [class*="bot_msg" i], [class*="msg" i][class*="bot" i]')]
+      .filter((m) => isVisible(m) && clean(m.innerText).length > 3);
+    if (all.length) {
+      const last = all[all.length - 1];
+      let t = clean(last.innerText);
+      if (last.contains(el)) t = clean(t.replace(clean(el.innerText || el.value || ""), ""));
+      if (t.length > 3 && !GREETING.test(t)) return t.slice(0, 300);
+    }
     const lines = (box.innerText || "").split(/[\r\n]+/).map(clean).filter((l) => l.length > 8 && !/^(save|skip|send|type here)/i.test(l));
-    const q = [...lines].reverse().find((l) => /\?\s*$/.test(l));
+    const q = [...lines].reverse().find((l) => /\?\s*$/.test(l) && !GREETING.test(l));
     return q ? q.slice(0, 300) : "";
   }
 
@@ -210,6 +229,17 @@
     const id = `jf${++counter}`;
     els.forEach((e) => (e.dataset.jfId = id));
     const label = extra.label || "";
+    // Dec 4: every fill (not only the repair) tells the answer engine what the page said about the box and whether it takes only numbers:
+    // the normal fill re-typed "Immediate" into LinkedIn's numeric Notice Period box 20 times, undoing the fix the repair/vision had typed.
+    const el0 = els[0];
+    if (el0 && el0.tagName === "INPUT" && !/^(radio|checkbox|file|hidden)$/i.test(el0.type || "")) {   // text-like boxes only
+      try {
+        const err = errorText(el0);
+        if (err) extra = { ...extra, error: err };
+      } catch (e) { /* never block a fill */ }
+      const im = el0.getAttribute("inputmode") || (/numeric/i.test(el0.id || "") ? "numeric" : "");
+      if (im) extra = { ...extra, inputmode: im };
+    }
     let q_conf;
     if (type === "radio" || type === "checkbox_group") q_conf = !label ? "none" : chatQuestion(els[0]) || els[0].closest("fieldset,[role=radiogroup],[role=group]") ? "high" : "medium";
     else if (type === "checkbox" || type === "file") q_conf = label ? "high" : "none";

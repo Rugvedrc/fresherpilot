@@ -172,9 +172,22 @@ def page_view(snap: dict) -> str:
         q = f"'{f['label'][:90]}'" if f.get("q_conf") != "none" else "[no readable question]"
         out.append(f"  {f['id']} [{f['kind']}] {flags}{q}{sec} | value: {val!r}{opts}")
     out.append("BUTTONS / LINKS (id 'text'):")
-    out += [f"  {b['id']} '{b['text'][:50]}'{' (disabled)' if b.get('disabled') else ''}" for b in snap.get("buttons", [])[:40]]
+    out += [f"  {b['id']} '{b['text'][:50]}'{' (disabled)' if b.get('disabled') else ''}{' (SELECTED: already chosen, do not click again)' if b.get('pressed') else ''}"
+            for b in snap.get("buttons", [])[:40]]
     out.append("PAGE TEXT: " + re.sub(r"\s+", " ", snap.get("text", ""))[:900])
-    return "\n".join(out)
+    out.append(aria_block(snap))
+    return "\n".join(x for x in out if x)
+
+
+def aria_block(snap: dict) -> str:
+    """On a page that did not move / shows errors: the browser's own accessibility tree, which keeps what the flat list loses (which
+    question a Yes/No button belongs to, pressed/checked/expanded state, icon-only buttons, the open dialog). Not on normal pages: tokens."""
+    from . import cloud
+    a = snap.get("aria") or ""
+    if not a or not (cloud.hard or snap.get("errors")):
+        return ""
+    return ("ACCESSIBILITY TREE (the browser's own view; when it disagrees with the lists above about a value, a state or which question a "
+            "control belongs to, trust the tree; act on ids from the lists):\n" + a[:4000])
 
 
 def history_text(mem: dict[str, Any], n: int = 8) -> str:
@@ -197,16 +210,42 @@ def ask_ai(ai, job: dict, profile: dict, mem: dict[str, Any], snap: dict) -> dic
             f"later; value too low -> next higher) instead of repeating it. Use ask for a REQUIRED fact that is not in the facts and is not one of these defaults "
             f"(a government ID, a reference's details, a date or number the facts do not hold): never make one up.\n\n"
             f"HISTORY:\n{history_text(mem)}\n\nCURRENT PAGE:\n{page_view(snap)}")
-    try:
-        res = ai(SYSTEM, user, SCHEMA)   # one fixed system text + facts first = the same prefix on every call (prompt cache)
-    except Exception:  # noqa: BLE001
-        return None
+    res = None
+    for attempt in (0, 1):
+        try:
+            res = ai(SYSTEM, user, SCHEMA)   # one fixed system text + facts first = the same prefix on every call (prompt cache)
+            break
+        except Exception as exc:  # noqa: BLE001
+            # Dec 4 audit: big stuck pages (aria tree added) failed on every Groq key and ended the run in the rules filler ("Couldn't answer").
+            # The failure is logged and the page is asked again WITHOUT the aria tree and with a shorter resume text.
+            print(f"   ai plan call failed ({type(exc).__name__}: {str(exc)[:100]}), prompt {len(user)} chars", flush=True)
+            if attempt == 0:
+                small = dict(snap)
+                small["aria"] = ""
+                user = user.replace(facts_text(profile, 3500), facts_text(profile, 1200)).replace(page_view(snap), page_view(small))
     item = res[0] if isinstance(res, list) and res else None
     return item if isinstance(item, dict) and isinstance(item.get("actions"), list) else None
 
 
 FINAL_BTN = re.compile(r"^(submit( (my )?application)?|send application|finish|complete application|confirm and submit|apply)$", re.I)
-BLOCKED = re.compile(r"cancel|back|delete|withdraw|discard|remove|google|facebook|linkedin|apple|sign ?out|log ?out", re.I)
+# INFO_LINK: informational links are never part of applying (Dec 4: privacy policy / "know about accommodation" were clicked and the run
+# left the form). Used by the planner, the fallback AI, the vision step and the extension's agent (autoapply.NEVER_CLICK / eyes.NEVER).
+INFO_LINK = r"privacy|terms (of|and) (use|service|conditions)|terms ?& ?conditions|cookie|legal notice|\bpolic(y|ies)\b|accommodat|accessibility|equal (employment )?opportunit|\beeo\b|know (more|about)|learn more|read more|\bhelp\b|\bfaq|about us|disclaimer|data protection|gdpr|candidate (data|privacy)|fraud|scam|recruitment fraud|contact us|careers? home|our (culture|values|benefits)|life at "
+BLOCKED = re.compile(r"cancel|back|delete|withdraw|discard|remove|google|facebook|linkedin|apple|sign ?out|log ?out|" + INFO_LINK, re.I)
+
+
+# removing a file / attachment / chip is how a wrong upload or a wrong pick is undone (Dec 4 Experian: the resume landed in "Upload profile image" and the
+# AI's correct "Delete file" was refused). Withdraw / delete application / delete account stay forbidden.
+UNDO_OWN = re.compile(r"^(delete|remove|clear)\b(?!.*\b(application|account|profile)\b).*\b(file|attachment|upload|image|photo|document|resume|cv|item|selection|skill)\b|^(delete|remove)( file| attachment)?$", re.I)
+
+
+REOPEN = re.compile(r"^(apply|apply now|apply here|apply online|easy apply|apply for (this|the) (job|position|role|vacancy|opening)|i'?m interested|start (your )?application)\b", re.I)
+
+
+def _in_form(snap: dict) -> bool:
+    """The page already shows the application form: 3+ fillable fields (or a modal form with 2+)."""
+    n = sum(1 for f in snap.get("fields", []) if f.get("kind") not in ("checkbox",) and (f.get("label") or f.get("kind") == "file"))
+    return n >= 3 or (bool(snap.get("dialog")) and n >= 2)
 
 
 MOVE_BTN = re.compile(r"^(save and continue|save & continue|continue|next|next step|save and next|proceed|review|submit( (my )?application)?|send application|finish)$", re.I)
@@ -267,6 +306,30 @@ def entry_fact(f: dict, profile: dict | None) -> tuple[bool, str]:
     return False, ""
 
 
+SKILLS_BOX = re.compile(r"skill|technolog|tools?\b|competenc|expertise", re.I)
+SKILL_CAP = 5
+
+
+def _cap_skills(acts: list[dict], snap: dict, feedback: list | None) -> list[dict]:
+    """A skills box gets at most SKILL_CAP additions per plan, and none when it is optional (Dec 4, Genpact: a 34-action plan typed every skill into
+    an optional "Type to Add Skills" box for ~2 min; the form reset and the run looped)."""
+    fields = {f["id"]: f for f in snap.get("fields", [])}
+    count: dict[str, int] = {}
+    keep = []
+    for a in acts:
+        f = fields.get(a.get("id"))
+        if a.get("do") == "set" and f and f.get("kind") == "combo" and SKILLS_BOX.search(str(f.get("label") or "")):
+            if not f.get("required"):
+                continue
+            count[f["id"]] = count.get(f["id"], 0) + 1
+            if count[f["id"]] > SKILL_CAP:
+                continue
+        keep.append(a)
+    if len(keep) < len(acts) and feedback is not None:
+        feedback.append(f"skills: optional skills boxes are left alone and at most {SKILL_CAP} skills go into a required one")
+    return keep
+
+
 def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None, facts: str = "", city: str = "", profile: dict | None = None) -> list[dict]:
     """Keep only the actions that are possible and safe; drop the rest (reasons are logged by the caller)."""
     from . import entry
@@ -274,13 +337,8 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None, 
 
     fields = {f["id"]: f for f in snap.get("fields", [])}
     buttons = {b["id"]: b for b in snap.get("buttons", [])}
-    best_entry = entry.best([b for b in snap.get("buttons", []) if not BLOCKED.search(b.get("text", ""))])
-    for a in plan["actions"]:   # a lower-ranked way in (Apply manually) while a better one is on the page (Autofill with resume): the better one
-        b = buttons.get(a.get("id")) if a.get("do") == "click" else None
-        if b and best_entry and b["id"] != best_entry["id"] and entry.rank(b["text"]) < 99 and entry.rank(best_entry["text"]) < entry.rank(b["text"]):
-            if feedback is not None:
-                feedback.append(f"'{b['text'][:30]}' replaced by the better way in '{best_entry['text'][:30]}'")
-            a["id"] = best_entry["id"]
+    # Dec 4 audit (Micron): the "better way in" REWRITE swapped the AI's correct "Apply Now" for an "Upload resume" match-score widget. The ranking
+    # stays advice in the prompt (HOW TO START); the AI's choice is never replaced by a heuristic it did not see.
     for a in plan["actions"]:   # a tick aimed at something that is not a checkbox (a file box, a text box) means the ONE unticked checkbox on the page
         if a.get("do") == "tick" and fields.get(a.get("id")) and fields[a["id"]]["kind"] not in ("checkbox", "radio"):
             boxes = [k for k, f in fields.items() if f["kind"] == "checkbox" and not f.get("checked")]
@@ -346,8 +404,14 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None, 
                 if feedback is not None:   # tell the AI what CAN be clicked (a chat asking Yes / No while it kept pressing a greyed-out Send: Quest Global, Nov 23)
                     usable = [x["text"][:24] for x in snap.get("buttons", []) if not x.get("disabled") and x.get("text", "").strip() and not BLOCKED.search(x["text"])][:10]
                     feedback.append(f"that button is not clickable now ({(b or {}).get('text', 'unknown id')!r}); clickable buttons: {usable}. If a question is waiting, answer it with one of them")
-            elif BLOCKED.search(b["text"]):
+            elif BLOCKED.search(b["text"]) and not UNDO_OWN.search(b["text"]):
                 a["_drop"] = f"'{b['text']}' is not allowed"
+            elif REOPEN.search(b["text"].strip()) and _in_form(snap):
+                # Dec 4 (DataArt): the form was open in a pop-up, 4 fields filled, and the AI pressed the job page's "Apply for the job" behind
+                # it: the form re-opened EMPTY and the run looped. Inside a form the way on is the form's own Send / Submit / Next.
+                a["_drop"] = f"'{b['text']}' would re-open the application: the form is already open; fill it and press its own Send / Submit / Next"
+                if feedback is not None:
+                    feedback.append(a["_drop"])
             elif MOVE_BTN.match(b["text"].strip()) and required_empty:
                 filled_now = {x["id"] for x in out if x.get("do") in ("set", "tick", "upload")}
                 left = [f for f in required_empty if f["id"] not in filled_now]
@@ -369,4 +433,5 @@ def check_plan(plan: dict, snap: dict, supported, feedback: list | None = None, 
             out.append(a)
         else:
             out.append({**a, "do": "_dropped"})
+    out = _cap_skills(out, snap, feedback)
     return out

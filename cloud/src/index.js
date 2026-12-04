@@ -244,7 +244,32 @@ const uidOf = (job) => `${job.source}:${job.id}`;
 const REMOTE = new RegExp(CONFIG.remote_regex, "i");
 const NATIONWIDE = new RegExp(CONFIG.nationwide_regex || "$^", "i");
 const FOREIGN = CONFIG.foreign_regex ? new RegExp(CONFIG.foreign_regex, "i") : null;
+function payLpa(job) {  // apify_jobs.pay_lpa
+  for (let text of [String(job.salary || ""), String(job.description || "").slice(0, 6000)]) {
+    text = text.toLowerCase();
+    const found = [];
+    for (const m of text.matchAll(new RegExp(CONFIG.pay_lpa_regex, "g"))) {
+      const before = text.slice(Math.max(0, m.index - 12), m.index), v = parseFloat(m[1]);
+      if (v >= 0.5 && v <= 60 && !before.includes("up to") && !before.includes("upto")) found.push(v);
+    }
+    for (const m of text.matchAll(new RegExp(CONFIG.pay_rs_regex, "g"))) {
+      const v = parseFloat(m[1].replace(/,/g, "")) * (m[2] === "month" ? 12 : 1) / 100000;
+      if (v >= 0.5 && v <= 60 && !text.slice(Math.max(0, m.index - 12), m.index).includes("up to")) found.push(v);
+    }
+    if (found.length) return Math.min(...found);
+  }
+  return 0;
+}
+function locationLane(job) {  // apify_jobs.location_lane
+  const loc = String(job.location || "").toLowerCase();
+  if (CONFIG.accept_words.some((w) => loc.includes(w)) || new RegExp(CONFIG.vague_regex).test(loc) || new RegExp(CONFIG.state_only_regex).test(loc)) return "near";
+  if (FOREIGN && FOREIGN.test(loc) && !loc.includes("india")) return "";
+  if (NATIONWIDE.test(loc) && !new RegExp(CONFIG.wfh_regex).test(loc)) return "near";
+  if (targetCompany(job.company) || (CONFIG.far_min_lpa && !new RegExp(CONFIG.wfh_regex).test(loc) && payLpa(job) >= CONFIG.far_min_lpa)) return "far";
+  return "";
+}
 function inWantedLocation(job) {  // apify_jobs.in_wanted_location: unknown / "India"-only locations stay
+  if ((CONFIG.accept_words || []).length) return locationLane(job) !== "";
   const words = CONFIG.city_words || [];
   const loc = String(job.location || "").toLowerCase();
   if (!words.length && !CONFIG.remote_ok) return !(FOREIGN && FOREIGN.test(loc) && !loc.includes("india"));  // anywhere in India
@@ -272,6 +297,8 @@ async function addJobs(env, jobs) {
   const t = now();
   const stmts = [];
   for (const j of fresh) {
+    // no salary column: the laptop applies the same far-away salary rule, so the figure travels in the text
+    if (j.salary && payLpa({ salary: j.salary }) && !String(j.description || "").includes(j.salary)) j.description = `Salary: ${j.salary}\n${j.description || ""}`;
     const rej = !inWantedLocation(j) ? ["other_city", j.location] : boardReject(j);
     stmts.push(env.DB.prepare("INSERT OR IGNORE INTO seen (id, at) VALUES (?, ?)").bind(uidOf(j), t));
     stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO jobs (id, source, title, company, location, experience, url, blog_url, posted,
@@ -738,7 +765,7 @@ const isNaukriIntern = (x) => /intern/i.test(String(x.jobType || "")) || (x.inte
 const mapNaukri = (x) => ({
   id: String(x.jobId), source: "Naukri", title: decode(x.title), company: x.companyName || "Unknown", location: x.location || "",
   experience: String(x.experienceText || "Not specified").replace("Yrs", "years").replace("Yr", "year"), posted: x.createdDate || "",
-  posted_days: daysAgo(x.createdDate), url: x.portalUrl || x.staticUrl || "", description: decode(x.description || x.shortDescription || ""),
+  posted_days: daysAgo(x.createdDate), salary: String(x.salary || ""), url: x.portalUrl || x.staticUrl || "", description: decode(x.description || x.shortDescription || ""),
   work_type: x.employmentType || x.jobType || "",
   // companyApplyJob true = "Apply on company site", false = Naukri's own apply (checked by hand, Nov 2026)
   apply_mode: x.companyApplyJob === true ? "site" : x.companyApplyJob === false ? "easy" : null });
@@ -798,27 +825,35 @@ async function srcApify(env, b) {
 
   // 2) start the source that has waited longest, if today's budget allows
   let limRes, lim;
-  let bestLeft = -1;
+  let total = 0, daily = 0;
+  st.bad = Object.fromEntries(Object.entries(st.bad || {}).filter(([, until]) => until > now()));  // keys that refused a run
+  const keys = [];
   for (const t of tokens) {
     const r = await b.fetch(`${APIFY}/users/me/limits`, authOf(t));
     const l = (await r.json().catch(() => ({}))).data;
     if (!l || !l.limits) { if (!lim) { limRes = r; } continue; }
     const lf = l.limits.maxMonthlyUsageUsd - l.current.monthlyUsageUsd;
-    if (lf > bestLeft) { bestLeft = lf; lim = l; limRes = r; auth = authOf(t); st.tok = t; }
-    if (lf >= 0.03) break;  // this key still has credit: use it
+    const end = Date.parse(l.monthlyUsageCycle.endAt);
+    total += Math.max(0, lf);
+    daily += Math.max(0, lf) / Math.max(1, Math.ceil((end - now()) / DAY));  // the day's budget = the sum of every key's own
+    lim = l;
+    keys.push({ t, l, lf, end });
   }
+  // one key until its credit is used up, then the next; the key that resets first goes first (its credit expires first)
+  keys.sort((x, y) => x.end - y.end);
+  const usable = keys.filter((k) => !st.bad[k.t.slice(-6)]);
+  const pick = usable.find((k) => k.lf >= 0.03) || [...(usable.length ? usable : keys)].sort((x, y) => y.lf - x.lf)[0];
+  if (pick) { lim = pick.l; auth = authOf(pick.t); st.tok = pick.t; }
   if (!lim || !lim.limits) throw new Error(`Apify rejected the token (HTTP ${limRes.status}): put a valid APIFY_API_KEY in .env and run python cloud/deploy.py`);
   const left = lim.limits.maxMonthlyUsageUsd - lim.current.monthlyUsageUsd;
-  const daysLeft = Math.max(1, Math.ceil((Date.parse(lim.monthlyUsageCycle.endAt) - now()) / DAY));
-  const daily = Math.max(0, left / daysLeft);
-  await warnApifyCredit(env, b, left, lim.monthlyUsageCycle.endAt);
+  await warnApifyCredit(env, b, total, lim.monthlyUsageCycle.endAt);
   for (const job of apifyJobsDue(st, env)) {
     // Each run may spend at least MIN_RUN (most cost far less: spend is counted at the real cost), never more
     // than what's left of today's budget.
     // what's left today; while the month has room a run may always spend its small minimum (a day that went
     // over must not stop Naukri / LinkedIn until tomorrow; spend is counted at the real cost, usually far less)
-    const leftToday = Math.max(daily - (st.spend[today] || 0), left > 0.5 ? 0.006 : 0);
-    const cap = Math.min(Math.max(0.006, daily * job.share * 1.5), leftToday);
+    const leftToday = Math.max(daily - (st.spend[today] || 0), total > 0.5 ? 0.006 : 0);
+    const cap = Math.min(Math.max(0.006, daily * job.share * 1.5), leftToday, Math.max(0, left));
     st.last[job.key] = now();
     if (cap < 0.003) continue;  // today's budget is used up: this source waits for its next turn
     const sinceH = Math.min(CONFIG.catchup_days * 24, (now() - ((st.prev || {})[job.key] || now() - CONFIG.posted_within_days * DAY)) / 3600000 + 1);
@@ -851,6 +886,7 @@ async function srcApify(env, b) {
     const body = await res.json().catch(() => ({}));
     const data = body.data || {};
     if (!data.id) {  // never fail silently again (Nov 19: Naukri sat idle for hours with "ok, 0 added")
+      if ([401, 402, 403].includes(res.status)) st.bad[st.tok.slice(-6)] = now() + 30 * 60 * 1000;  // next step takes the next key
       await setState(env, "ap", st);
       throw new Error(`Apify did not start ${job.key} (HTTP ${res.status}): ${String(body.error?.message || body.error?.type || JSON.stringify(body)).slice(0, 200)}`);
     }
@@ -1286,7 +1322,8 @@ function alertTooOld(j) {
 // priority banner. Names are compared without generic words (Technologies, Services, India, Limited...), whole words from the start.
 const GENERIC = new RegExp("\\b(technologies|technology|services|service|limited|ltd|pvt|private|india|inc|systems|software|solutions|global|group|corporation|corp|llc)\\b", "g");
 const coKey = (n) => String(n || "").toLowerCase().replace(/&/g, "").replace(GENERIC, " ").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
-const TARGETS = (CONFIG.li_companies || []).map((c) => coKey(c[0])).filter((k) => k.length >= 2);
+const TARGETS = (CONFIG.priority_companies || []).map(coKey).filter((k) => k.length >= 2);
+const PRIORITY_TITLE = new RegExp(CONFIG.priority_title || "$^", "i");
 function targetCompany(company) {
   const k = coKey(company);
   if (!k) return "";
@@ -1336,7 +1373,7 @@ function jobText(j) {  // same look as the laptop app's alerts
     const m = (Date.now() - j.found_at) / 60000 + j.within_min;
     if (m < 36 * 60) posted = "< " + ago(m).replace(" ago", "") + " ago";
   }
-  const tc = targetCompany(j.company);
+  const tc = f.freshers_welcome || PRIORITY_TITLE.test(j.title || "") ? targetCompany(j.company) : "";  // the job itself must be a fresher job
   // Layout: header (priority banner or "New job"), the role, then one fact per line, then why it fits.
   const lines = [tc ? `⭐ <b>PRIORITY · ${esc(tc)}</b>\n<i>Simple test + interview hiring: apply fast</i>` : `🆕 <b>New job</b>`, "",
                  `💼 <b>${esc(j.title)}</b>`, `🏢 ${esc(j.company)}`];

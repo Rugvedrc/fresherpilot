@@ -292,6 +292,71 @@ def preview(job: dict[str, Any], found: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------- email (Gmail SMTP)
 
 
+_CLOSING = re.compile(r"^(thanks|thank you|regards|best|best regards|kind regards|warm regards|sincerely|cheers)\b.*$", re.I)
+_URL = re.compile(r"(https?://[^\s<>|]+)")
+
+
+def _esc(t: str) -> str:
+    import html as _h
+    return _h.escape(t or "", quote=True)
+
+
+def _linkify(t: str) -> str:
+    """Escaped text with URLs turned into short, readable links (no raw https://... strings in the mail)."""
+    out, last = [], 0
+    for m in _URL.finditer(t):
+        out.append(_esc(t[last:m.start()]))
+        url = m.group(1).rstrip(".,)")
+        label = re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+        out.append(f'<a href="{_esc(url)}" style="color:#1d4ed8;text-decoration:none;">{_esc(label)}</a>')
+        last = m.start() + len(m.group(1).rstrip(".,)"))
+    out.append(_esc(t[last:]))
+    return "".join(out)
+
+
+def html_email(text_body: str, vals: dict[str, str], resume_name: str = "") -> str:
+    """The HTML version of an application e-mail (Dec 4, owner: the plain-text mail looked unpolished). Plain and professional on purpose: a
+    recruiter's inbox, not a newsletter. Body paragraphs come from the template as written; the signature is built from the profile (name,
+    headline, phone, e-mail, LinkedIn / GitHub / portfolio as words). Inline styles + one table: Gmail, Outlook and phones render it the same."""
+    lines = (text_body or "").splitlines()
+    cut = next((i for i, l in enumerate(lines) if _CLOSING.match(l.strip())), len(lines))
+    closing = lines[cut].strip() if cut < len(lines) else ""
+    paras = [p.strip() for p in "\n".join(lines[:cut]).split("\n\n") if p.strip()]
+    body = "".join(
+        f'<p style="margin:0 0 16px 0;">{"<br>".join(_linkify(x) for x in p.splitlines())}</p>' for p in paras)
+    links = []
+    for key, label in (("linkedin", "LinkedIn"), ("github", "GitHub"), ("portfolio", "Portfolio")):
+        url = (vals.get(key) or "").strip()
+        if url:
+            links.append(f'<a href="{_esc(url)}" style="color:#1d4ed8;text-decoration:none;font-weight:600;">{label}</a>')
+    contact = []
+    if vals.get("phone"):
+        contact.append(f'<a href="tel:{_esc(re.sub(r"[^0-9+]", "", vals["phone"]))}" style="color:#374151;text-decoration:none;">{_esc(vals["phone"])}</a>')
+    if vals.get("email"):
+        contact.append(f'<a href="mailto:{_esc(vals["email"])}" style="color:#374151;text-decoration:none;">{_esc(vals["email"])}</a>')
+    sep = '<span style="color:#d1d5db;">&nbsp;&nbsp;|&nbsp;&nbsp;</span>'
+    signature = ""
+    if cut < len(lines) or vals.get("my_name"):
+        signature = (
+            f'<p style="margin:0 0 6px 0;">{_esc(closing or "Thanks,")}</p>'
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px;border-left:3px solid #1d4ed8;">'
+            '<tr><td style="padding:2px 0 2px 12px;">'
+            f'<div style="font-size:16px;font-weight:700;color:#111827;">{_esc(vals.get("my_name", ""))}</div>'
+            + (f'<div style="font-size:13px;color:#6b7280;margin-top:2px;">{_esc(vals.get("headline", ""))}</div>' if vals.get("headline") else "")
+            + (f'<div style="font-size:13px;margin-top:8px;">{sep.join(contact)}</div>' if contact else "")
+            + (f'<div style="font-size:13px;margin-top:4px;">{sep.join(links)}</div>' if links else "")
+            + '</td></tr></table>')
+    attach = (f'<p style="margin:22px 0 0 0;font-size:12px;color:#9ca3af;">Resume attached: {_esc(resume_name)}</p>' if resume_name else "")
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+        '<body style="margin:0;padding:0;background:#ffffff;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="left" style="padding:8px 4px;">'
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;"><tr>'
+        '<td style="font-family:\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.6;color:#1f2937;">'
+        + body + signature + attach +
+        '</td></tr></table></td></tr></table></body></html>')
+
+
 def sender_address() -> str:
     from fresherpilot.core import users
 
@@ -349,7 +414,9 @@ def send_emails(job: dict[str, Any], uid: str, items: list[dict[str, str]], subj
             msg["From"] = f"{my_name} <{me}>" if my_name else me
             msg["To"] = item["to"]
             msg["Subject"] = render(subject_tpl, vals).replace("\n", " ")
-            msg.set_content(render(body_tpl, vals))
+            text = render(body_tpl, vals)
+            msg.set_content(text)   # plain text stays: some clients / filters read only that part
+            msg.add_alternative(html_email(text, vals, resume.name if pdf else ""), subtype="html")
             if pdf:
                 msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=resume.name)
             try:

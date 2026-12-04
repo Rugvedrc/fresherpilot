@@ -455,5 +455,16 @@ def bank_answer(field: dict[str, Any], profile: dict[str, Any]) -> tuple[str, bo
             if value is None:
                 return None  # a rule decided to leave it to the AI (e.g. a foreign-country question)
             value = str(value)
+            if value and _wants_number(field) and not re.search(r"\d", value):
+                # a NUMBER box (type=number, or the page refused the last value with a number hint: LinkedIn "Invalid input") never gets
+                # words (Dec 4: "Immediate" was typed into LinkedIn's numeric "Notice Period" 20 times, overwriting the vision's "0")
+                if re.match(r"(immediate|immediately|now|none|no|not applicable|n/?a|fresher)\b", value.strip(), re.I):
+                    return ("0", review)
+                return None   # the AI answers it with the page's error text
             return (value, review)   # value "" = a known question with no answer on file (left empty)
     return None
+
+
+def _wants_number(field: dict[str, Any]) -> bool:
+    hint = " ".join(str(field.get(k) or "") for k in ("error", "expects", "inputmode"))
+    return str(field.get("type") or "").lower() == "number" or bool(re.search(r"only a number|numeric|whole number|decimal|digits? only|enter a number", hint, re.I))

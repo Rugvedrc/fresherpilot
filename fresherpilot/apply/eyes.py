@@ -21,7 +21,8 @@ FAST = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
 URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 NEVER = re.compile(r"^\s*(cancel|back|previous|delete|remove|withdraw|discard|exit|close application|sign ?out|log ?out|reset|clear( all)?)\b|"
-                   r"continue with (google|linkedin|facebook|apple|microsoft)|sign (in|up) with|unsubscribe|report (this )?job|save (for later|job)", re.I)
+                   r"continue with (google|linkedin|facebook|apple|microsoft)|sign (in|up) with|unsubscribe|report (this )?job|save (for later|job)|"
+                   r"(view|watch|see) (a |an )?(short )?(ad|advert|video ad)|site-?wide access|unlock (the )?(content|access|page|link)|rewarded ad|ad to (continue|unlock)|skip ad|explore (all )?jobs|browse (all )?jobs|privacy|terms (of|and) (use|service|conditions)|terms ?& ?conditions|cookie|legal notice|\bpolic(y|ies)\b|accommodat|accessibility|equal (employment )?opportunit|\beeo\b|know (more|about)|learn more|read more|\bhelp\b|\bfaq|about us|disclaimer|data protection|gdpr|candidate (data|privacy)|fraud|scam|recruitment fraud|contact us|careers? home|our (culture|values|benefits)|life at ", re.I)   # Dec 4: never ads / never wander off a dead job page
 NAV = re.compile(r"^(english|language|settings|help|menu|search|search for jobs|view all jobs|home|my applications|my jobs|my profile|profile|account|"
                  r"notifications|messaging|jobs|network|careers home|similar jobs|people also viewed|show more jobs)\b", re.I)
 LOGIN = re.compile(r"^\s*(sign ?in|log ?in|create (an )?account|register|join now)\b", re.I)

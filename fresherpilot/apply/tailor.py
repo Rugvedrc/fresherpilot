@@ -15,6 +15,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,63 @@ def cache_key(d: dict[str, Any], job: dict[str, Any]) -> str:
                       job.get("title"), job.get("company"), _jd(job),
                       (rb.TEMPLATE_DIR / "template.html").stat().st_mtime], ensure_ascii=False, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+SIMILAR = 0.8          # share of the skills two posts have in common (Jaccard) from which one resume serves both
+SIMILAR_MIN = 4        # fewer recognised skills than this = too little to compare: a new resume
+SIMILAR_DAYS = 21
+# Stacks that are not yours still make two "SDE" posts different (Java + Docker + SQL is not Python + Docker + SQL)
+OTHER_STACKS = ("java", "spring", "spring boot", "kotlin", "c#", ".net", "asp.net", "c++", "golang", "rust", "scala", "php", "laravel", "ruby", "rails",
+                "node.js", "nodejs", "express", "angular", "vue", "swift", "flutter", "android", "ios", "salesforce", "sap", "servicenow", "kubernetes",
+                "terraform", "kafka", "spark", "snowflake", "databricks", "power bi", "tableau", "embedded", "verilog", "selenium", "cobol", "mainframe")
+
+
+def _base_key(d: dict[str, Any]) -> str:
+    """Everything a resume depends on except the job: a resume made from older facts / prompt / template is never reused."""
+    raw = json.dumps([PROMPT_VERSION, {k: d[k] for k in ("experience", "projects", "skills", "achievements", "resume")},
+                      (rb.TEMPLATE_DIR / "template.html").stat().st_mtime], ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def signature(d: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    """What a tailored resume can react to: the headline role for the title and which of YOUR skills (rows, also known, near) the WHOLE post names."""
+    sk = d["skills"]
+    names = [i for r in sk["rows"] for i in r["items"]] + list(sk.get("also_know") or []) + list(sk.get("near") or {}) + list(sk.get("form_only") or []) + list(OTHER_STACKS)
+    text = f"{job.get('title') or ''}\n{_jd_full(job)}".lower()
+    found = set()
+    for n in names:
+        forms = {n.lower(), re.sub(r"\s*\(.*?\)", "", n).strip().lower()}
+        forms |= {re.sub(r"s$", "", x) for x in forms if len(x) > 4}
+        if any(x and re.search(r"(?<![a-z0-9+#])" + re.escape(x) + r"(?:s)?(?![a-z0-9+#])", text) for x in forms):
+            found.add(n.lower())
+    return {"role": rb.pick_role("", str(job.get("title") or ""), d["resume"]["roles_allowed"], "")
+            or re.sub(r"[^a-z0-9]+", " ", str(job.get("title") or "").lower()).strip(), "skills": sorted(found)}
+
+
+def alike(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """0-1; 0 when the headline roles differ or a post names too few of your skills."""
+    x, y = set(a.get("skills") or []), set(b.get("skills") or [])
+    if a.get("role") != b.get("role") or min(len(x), len(y)) < SIMILAR_MIN:
+        return 0.0
+    return len(x & y) / len(x | y)
+
+
+def find_similar(tdir: Path, base: str, sig: dict[str, Any], uid: str) -> dict[str, Any] | None:
+    """The most alike earlier resume (no AI call, no new PDF); reused ones never count as a source (no drifting chains)."""
+    best, score = None, 0.0
+    for p in tdir.glob("*.json"):
+        try:
+            if time.time() - p.stat().st_mtime > SIMILAR_DAYS * 86400:
+                continue
+            info = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if info.get("base") != base or info.get("reused_from") or info.get("uid") == uid or not Path(info.get("path") or "x").is_file():
+            continue
+        n = alike(sig, info.get("sig") or {})
+        if n >= SIMILAR and n > score:
+            best, score = info, n
+    return {**best, "reused_from": best["uid"], "similarity": round(score, 2)} if best else None
 
 
 def _prompt(d: dict[str, Any], job: dict[str, Any]) -> str:
@@ -162,7 +220,14 @@ def tailor(job: dict[str, Any], uid: str = "", fresh: bool = False) -> dict[str,
             pass
     if len(_jd(job)) < 200:
         raise ValueError("job description too short to tailor")
-    with _lock:
+    base, sig = _base_key(d), signature(d, job)
+    with _lock:   # inside the lock: two alike jobs queued together make one resume
+        same = None if fresh else find_similar(tdir, base, sig, uid)
+        if same:
+            info = {**same, "key": key, "uid": uid, "title": job.get("title"), "company": job.get("company"), "sig": sig}
+            meta.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"[tailor] {uid}: same resume as {same['reused_from']} ({same['similarity']:.0%} alike)", flush=True)
+            return {"pdf": Path(info["path"]), "info": info}
         choice = _ask(_prompt(d, job))
         if not choice:
             raise RuntimeError("no AI answer (all keys busy?)")
@@ -179,15 +244,15 @@ No self-praise words (expert, proven, passionate). JSON: {{"summary": ""}}""")
             if again.get("summary"):
                 params["summary"] = again["summary"]
         built = rb.build(params)
-    data = built["data"]
-    info = {"key": key, "uid": uid, "title": job.get("title"), "company": job.get("company"), "path": built["path"],
-            "pages": built["pages"], "role": data["role"], "terms": data["terms"], "summary": rb.plain(data["summary"]),
-            "skills_added": sorted({i for r in data["skills"] for i in r["items"]} - {i for r in d["skills"]["rows"] for i in r["items"]}),
-            "projects": [p["id"] for p in data["projects"]],
-            "matched": [str(x) for x in (choice.get("matched") or [])][:12],
-            "missing": _really_missing(d, choice.get("missing")), "warnings": built["warnings"],
-            "file_name": built["file_name"]}
-    meta.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+        data = built["data"]
+        info = {"key": key, "base": base, "sig": sig, "uid": uid, "title": job.get("title"), "company": job.get("company"), "path": built["path"],
+                "pages": built["pages"], "role": data["role"], "terms": data["terms"], "summary": rb.plain(data["summary"]),
+                "skills_added": sorted({i for r in data["skills"] for i in r["items"]} - {i for r in d["skills"]["rows"] for i in r["items"]}),
+                "projects": [p["id"] for p in data["projects"]],
+                "matched": [str(x) for x in (choice.get("matched") or [])][:12],
+                "missing": _really_missing(d, choice.get("missing")), "warnings": built["warnings"],
+                "file_name": built["file_name"]}
+        meta.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"pdf": Path(built["path"]), "info": info}
 
 

@@ -127,3 +127,9 @@ Zensar 9, Capgemini ~7, Birlasoft 4, Genpact 3, Cognizant 2, Mphasis 2, CGI 2.
 - Indeed company searches now run on their own machines `ic0` / `ic1` (half the names each, `indeed.yml` matrix `[indeed, ic0, ic1]`); the `indeed`
   machine does role x place only. Read keys `indeed_ic0` / `indeed_ic1` in `gh_read`. The matrix change applies when the current indeed run ends.
 - Foundit: search JSON (`/middleware/jobsearch`, no login) works but has no description and job pages are Access Denied; not built (decision pending).
+
+## Dec 3 2026: priority review (own data Oct 26 - Dec 3, 53,623 jobs)
+- Star now = company in `search_config.PRIORITY_COMPANIES` (20, was 92) AND a fresher job (`freshers_welcome` fact or `PRIORITY_TITLE`). Kept: an explicit
+  fresher opening since ~Nov 10, not only 2027 batch. Before, NTT DATA had 53 "approved" jobs, only 9 explicitly for freshers.
+- NTT DATA out: owner was told by a director that fresher hiring is frozen (our data still shows "Associate Software Development Engineer" posts, Nov 27-30).
+- Un-starred companies are still read and alerted as normal jobs.

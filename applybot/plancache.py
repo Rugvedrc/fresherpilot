@@ -77,10 +77,37 @@ def field_key(f: dict) -> str:
     return f"{_norm(f.get('block') or '')}|{_norm(f.get('label') or '')}|{f.get('kind')}"
 
 
-def signature(snap: dict, kind: str) -> str:
+# Companies on the same applicant-tracking system share their page layouts (Workday: same field names, same steps). A page learned on one
+# Workday company is replayed on the next one (Dec 4: "once a form is known it should be fast"). Key = the ATS family instead of the host.
+FAMILIES = (
+    (r"myworkdayjobs\.com$|myworkdaysite\.com$|\.wd\d+\.", "ats:workday"),
+    (r"\.fa\.[a-z0-9-]+\.oraclecloud\.com$|oraclecloud\.com$", "ats:oracle"),
+    (r"successfactors\.(com|eu)$|sapsf\.", "ats:successfactors"),
+    (r"taleo\.net$", "ats:taleo"),
+    (r"greenhouse\.io$", "ats:greenhouse"),
+    (r"lever\.co$", "ats:lever"),
+    (r"ashbyhq\.com$", "ats:ashby"),
+    (r"icims\.com$", "ats:icims"),
+    (r"smartrecruiters\.com$", "ats:smartrecruiters"),
+    (r"avature\.net$", "ats:avature"),
+    (r"phenompeople\.com$", "ats:phenom"),
+    (r"darwinbox\.(in|com)$", "ats:darwinbox"),
+    (r"zohorecruit\.(com|in)$", "ats:zoho"),
+)
+
+
+def family(host: str) -> str:
+    h = (host or "").lower()
+    for rx, name in FAMILIES:
+        if re.search(rx, h):
+            return name
+    return ""
+
+
+def signature(snap: dict, kind: str, scope: str = "") -> str:
     fields = sorted({f"{f.get('kind')}:{_norm(f.get('label') or '')}:{_norm(f.get('block') or '')}" for f in snap.get("fields", []) if (f.get("label") or "").strip() or f.get("kind") == "file"})
     buttons = sorted({_norm(b["text"]) for b in snap.get("buttons", []) if MOVE.match((b.get("text") or "").strip())})
-    raw = snap.get("host", "") + "|" + kind + "|" + "|".join(fields) + "||" + "|".join(buttons)
+    raw = (scope or snap.get("host", "")) + "|" + kind + "|" + "|".join(fields) + "||" + "|".join(buttons)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -119,6 +146,9 @@ def build_plan(snap: dict, kind: str, profile: dict) -> tuple[dict | None, str]:
     """(plan, signature). plan is None when there is no usable entry; the caller then asks the AI."""
     sig = signature(snap, kind)
     ent = _load(snap.get("host", "")).get(sig)
+    fam = family(snap.get("host", ""))
+    if (not ent or time.time() - float(ent.get("at", 0)) > MAX_AGE_S) and fam:   # never seen on this company: learned on another company of the same ATS?
+        ent = _load(fam).get(signature(snap, kind, fam))
     if not ent or time.time() - float(ent.get("at", 0)) > MAX_AGE_S:
         return None, sig
     fields_by_key: dict[str, dict] = {}
@@ -171,19 +201,29 @@ def make_record(snap: dict, kind: str, executed: list[dict], clicked: str, profi
             return None
         ref = leaves.get(_norm(val)) if a["do"] == "set" and f.get("kind") in ("text", "email", "tel", "number", "date", "combo", "select") else None
         sets.append({"do": a["do"], "key": field_key(f), "ref": ref, "value": None if ref else val})
-    return {"sig": signature(snap, kind), "host": snap.get("host", ""), "sets": sets, "click": _norm(clicked)}
+    fam = family(snap.get("host", ""))
+    return {"sig": signature(snap, kind), "host": snap.get("host", ""), "sets": sets, "click": _norm(clicked),
+            "fam": fam, "fam_sig": signature(snap, kind, fam) if fam else ""}
 
 
 def learn(rec: dict) -> None:
-    data = _load(rec["host"])
-    old = data.get(rec["sig"], {})
-    data[rec["sig"]] = {"sets": rec["sets"], "click": rec["click"], "n": int(old.get("n", 0)) + 1, "at": time.time()}
-    for k in [k for k, v in data.items() if time.time() - float(v.get("at", 0)) > MAX_AGE_S]:
-        data.pop(k, None)
-    _save(rec["host"], data)
+    for scope, sig in ((rec["host"], rec["sig"]), (rec.get("fam") or "", rec.get("fam_sig") or "")):
+        if not scope or not sig:
+            continue
+        data = _load(scope)
+        old = data.get(sig, {})
+        data[sig] = {"sets": rec["sets"], "click": rec["click"], "n": int(old.get("n", 0)) + 1, "at": time.time()}
+        for k in [k for k, v in data.items() if time.time() - float(v.get("at", 0)) > MAX_AGE_S]:
+            data.pop(k, None)
+        _save(scope, data)
 
 
-def forget(host: str, sig: str) -> None:
+def forget(host: str, sig: str, fam_sig: str = "") -> None:
     data = _load(host)
     if data.pop(sig, None) is not None:
         _save(host, data)
+    fam = family(host)
+    if fam and fam_sig:
+        data = _load(fam)
+        if data.pop(fam_sig, None) is not None:
+            _save(fam, data)

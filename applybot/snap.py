@@ -86,7 +86,10 @@ JS = r"""
       mark('group');
     }
     if (!out.some(Boolean) && el.getAttribute('title')) { out.push(el.getAttribute('title')); mark('title'); }
-    if (!out.some(Boolean) && el.placeholder) { out.push(el.placeholder); mark('placeholder'); }
+    // a generic placeholder ("Pick a date", "Select...", "dd/mm/yyyy") says HOW to answer, not WHAT is asked: the text next to the box is the question
+    // (Dec 4, Bosch SmartRecruiters: the work-history "From" / "To" boxes were read as "Pick a date" and the run stopped). Used only as a last resort.
+    const GENERIC_PH = /^(pick|select|choose|enter|type|search|click|please|tap)\b|^(dd|mm|yyyy|yy)[\/\-. ]|^e\.?g\.?\b|^\W*$/i;
+    if (!out.some(Boolean) && el.placeholder && !GENERIC_PH.test(el.placeholder.trim())) { out.push(el.placeholder); mark('placeholder'); }
     if (!out.some(Boolean)) {   // GEOMETRY: the closest short text right above (or left of) the control (custom web components keep the label in a separate cell)
       const r = el.getBoundingClientRect(); let best = '', bd = 1e9, up = el.parentElement;
       for (let i = 0; i < 6 && up && !best; i++, up = up.parentElement) {
@@ -103,6 +106,7 @@ JS = r"""
       }
       if (best) { out.push(best.replace(/[ ]*[*:][ ]*$/, '')); mark('geometry'); }
     }
+    if (!out.some(Boolean) && el.placeholder) { out.push(el.placeholder); mark('placeholder'); }   // last resort: a generic placeholder
     if (!out.some(Boolean)) {   // last resort: a test-id style attribute on the control or its wrappers ("manual_Last_Name" -> "Last Name")
       let n = el;
       for (let i = 0; i < 4 && n && !out.some(Boolean); i++, n = n.parentElement) {
@@ -177,7 +181,9 @@ JS = r"""
 
   const fields = [];
   const seenRadio = new Set();
-  q('input,textarea,select,[role=combobox],[role=listbox][aria-haspopup],button[aria-haspopup=listbox],[role=radio],[role=checkbox],[contenteditable=true]').forEach((el) => {
+  // [role=listbox][aria-expanded]: a COLLAPSED listbox is a dropdown (Google Forms "Choose"; Dec 4 Knowledgesprint: the required question was
+  // invisible to the runner, the AI named a field it did not have, the run looped)
+  q('input,textarea,select,[role=combobox],[role=listbox][aria-haspopup],[role=listbox][aria-expanded],button[aria-haspopup=listbox],[role=radio],[role=checkbox],[contenteditable=true]').forEach((el) => {
     if (!inRoot(el)) return;
     const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && ['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return;   // (a <button type=button aria-haspopup=listbox> is a dropdown: kept)
@@ -217,11 +223,31 @@ JS = r"""
                 minlength: el.minLength > 0 ? el.minLength : 0, min: el.getAttribute('min') || '', max: el.getAttribute('max') || '', step: el.getAttribute('step') || '',
                 readonly: !!el.readOnly, disabled: !!el.disabled, title: (el.getAttribute('title') || '').slice(0, 120), validation: (el.validationMessage || '').slice(0, 160) };
     if (kind === 'radio') {
-      const key = (el.name || '') + '|' + (groupLabel(el) || '');
-      if (el.name && seenRadio.has(key)) { const g = fields.find((x) => x._key === key); if (g) { g.options.push(optLabel(el) || labelOf(el) || txt(el.parentElement)); g.opt_ids.push(stamp(el)); if (el.checked || el.getAttribute('aria-checked') === 'true') g.value = optLabel(el) || labelOf(el) || txt(el.parentElement); } return; }
-      seenRadio.add(key); f._key = key;
-      f.options = [optLabel(el) || labelOf(el) || txt(el.parentElement)]; f.opt_ids = [stamp(el)];
-      f.value = (el.checked || el.getAttribute('aria-checked') === 'true') ? f.options[0] : '';
+      // ONE question = the radios in the same group box (fieldset / radiogroup / group: what the browser itself reports as one group), else the
+      // same name. Dec 4 (Jobvite, Tyler Technologies): every option was rendered twice (a hidden nameless radio + the real one); grouping by name
+      // only made 3 "questions" out of one Yes/No, two of them could never be answered, and Send was never pressed.
+      const gl = groupLabel(el) || '';
+      const box = el.closest('fieldset,[role=radiogroup],[role=group]');
+      let bid = '';
+      if (box) { if (!box.getAttribute('data-fpr')) { window.__fpr = (window.__fpr || 0) + 1; box.setAttribute('data-fpr', frameNo + 'r' + window.__fpr); } bid = box.getAttribute('data-fpr'); }
+      const key = bid ? 'b:' + bid : (el.name ? 'n:' + el.name + '|' + gl : (gl ? 'l:' + gl : ''));
+      const optText = optLabel(el) || labelOf(el) || txt(el.parentElement);
+      const isOn = el.checked || el.getAttribute('aria-checked') === 'true';
+      if (key && seenRadio.has(key)) {
+        const g = fields.find((x) => x._key === key);
+        if (g) {
+          const at = g.options.indexOf(optText);
+          if (at >= 0) {   // the same option again (a hidden twin): keep the copy a person can see and click
+            if (vis(el) && !g._ovis[at]) { g.opt_ids[at] = stamp(el); g._ovis[at] = true; if (at === 0) g.id = g.opt_ids[0]; }
+          } else { g.options.push(optText); g.opt_ids.push(stamp(el)); g._ovis.push(vis(el)); }
+          if (isOn) g.value = optText;
+        }
+        return;
+      }
+      if (key) seenRadio.add(key);
+      f._key = key || ('u:' + Math.random());
+      f.options = [optText]; f.opt_ids = [stamp(el)]; f._ovis = [vis(el)];
+      f.value = isOn ? f.options[0] : '';
       f.id = f.opt_ids[0];
     } else {
       f.id = stamp(el);
@@ -233,6 +259,9 @@ JS = r"""
         if (!f.value) {   // react-select & co: the chosen value is shown in a sibling element, the input itself stays empty
           let up = el.parentElement;
           for (let i = 0; i < 5 && up && !f.value; i++, up = up.parentElement) {
+            // never read another field's value: stop as soon as this level holds other controls (Dec 4, Genpact Workday: "Phone Device Type"
+            // was read as "Microsoft Office", a chip of the skills box next to it, so an empty required field looked filled and the run looped)
+            if (q(CTRL, up).filter((c) => c !== el && !el.contains(c)).length > 0) break;
             const sv = up.querySelector('[class*=single-value i],[class*=singleValue i],[class*=multi-value__label i],[class*=selected-value i],[class*=SelectedValue i]');
             if (sv && txt(sv) && !/^(select|choose)/i.test(txt(sv))) f.value = txt(sv);
             // chip / pill selections (Workday selectedItem, MUI / generic chips): what the control HOLDS is the text of its chips. Without this a chosen
@@ -243,6 +272,16 @@ JS = r"""
         } }
       else if (kind === 'file') {
         f.value = (el.files && el.files.length) ? el.files[0].name : '';
+        if (!f.value) {   // Dec 4 (Ashby): the page shows the uploaded file ("resume.pdf", Replace / Delete file) and EMPTIES the input: that slot is filled
+          let up2 = el.parentElement;
+          for (let i = 0; i < 4 && up2 && !f.value; i++, up2 = up2.parentElement) {
+            if (q('input[type=file]', up2).length > 1) break;
+            const t2 = txt(up2);
+            const m2 = t2.match(/[\w ()\-.,]{1,80}\.(pdf|docx?|rtf|txt|odt)\b/i);
+            if (m2) f.value = m2[0].trim();
+            else if (q('button,[role=button],a', up2).some((b) => /^(replace|delete file|remove file|change file)\b/i.test(txt(b) || b.getAttribute('aria-label') || ''))) f.value = '(file attached)';
+          }
+        }
         // The upload button's own label ("Attach", "Choose file") says nothing: the slot's name is the heading above it
         // ("Resume/CV", "Cover Letter"). Walk up a few levels to the nearest heading / label that is not a button word.
         let up = el.parentElement, head = '';
@@ -261,7 +300,7 @@ JS = r"""
     if (ffb) f.block = ffb.getAttribute('data-automation-id') + '#' + (ffb.id || '');
     fields.push(f);
   });
-  fields.forEach((f) => delete f._key);
+  fields.forEach((f) => { delete f._key; delete f._ovis; });
 
   const buttons = [];
   q('button,[role=button],input[type=submit],input[type=button],a[href],a[role=button],[data-automation-id*=Button i]').forEach((el) => {
@@ -271,7 +310,13 @@ JS = r"""
     if (!t) return;
     const isLink = el.tagName === 'A';
     if (isLink && !/\b(apply|add|another|interested|continue|next|submit|sign ?in|log ?in|create|register|sign ?up|start|proceed|review|manually|resume|upload|verify|finish|send|privacy|terms|statement|agreement|policy|conditions|accept)\b/i.test(t)) return;
-    buttons.push({ id: stamp(el), frame: frameNo, text: t, disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'), link: isLink, href: isLink ? (el.href || '') : '',
+    // pressed / selected state of toggle buttons (Yes / No pills): without it an answered question looked unanswered and the runner clicked
+    // Yes, No, No... forever (Dec 4, OpenAI on Ashby; Oracle HCM pills before)
+    // only answer-like buttons (Yes / No / an option) can be 'selected'; an 'active' class on Submit / Next must never stop it being pressed
+    const toggleLike = t.length < 40 && !/submit|next|continue|apply|save|send|review|upload|sign|log ?in|create|add|delete|remove|replace|cancel|back/i.test(t);
+    const pressed = toggleLike && (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
+      || /(^|[\s_-])(selected|active|checked|is-selected|isSelected|_selected|--selected|toggled|on)([\s_-]|$)/.test((el.className && el.className.toString()) || ''));
+    buttons.push({ id: stamp(el), frame: frameNo, text: t, pressed, disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'), link: isLink, href: isLink ? (el.href || '') : '',
                    primary: /primary|submit|next|continue|apply/i.test((el.className && el.className.toString()) + ' ' + (el.getAttribute('data-automation-id') || '')) });
   });
   const errors = q('[role=alert],[class*=error i],[class*=alert-danger i],[data-automation-id*=error i],[aria-live=assertive]').filter((e) => inRoot(e) && vis(e)).map(txt).filter((s) => s && s.length < 220);
@@ -352,5 +397,5 @@ def locate(snap: dict, ident: str):
 def state_key(snap: dict) -> str:
     """Changes when anything the user would notice changes (used to detect 'no progress')."""
     f = "|".join(f"{x['id']}={x['value']}" for x in snap["fields"])
-    b = "|".join(x["text"] for x in snap["buttons"])
+    b = "|".join(x["text"] + ("*" if x.get("pressed") else "") for x in snap["buttons"])   # a toggle that became selected IS progress
     return f"{snap['url']}#{'/'.join(snap['headings'][:2])}#{b}#{f}#{len(snap['errors'])}"

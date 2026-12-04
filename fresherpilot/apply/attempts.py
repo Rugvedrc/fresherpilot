@@ -31,7 +31,9 @@ CODES = {
 # how many automatic tries a job gets per code, and the wait before the next one
 # needs_you (sign-in wall, CAPTCHA, a question only you can answer) is never retried automatically: a retry hits the same wall, and
 # repeated sign-ins can lock the portal account (Nov 24 audit: one Amazon job had 14 runs in 2 days).
-BUDGET = {"needs_you": (0, 0), "rejected_incomplete": (1, 6 * 3600), "unverified": (1, 4 * 3600), "answer_not_committed": (1, 2 * 3600),
+# signin_budget: the portal's day budget of sign-ins / code mails ran out (Dec 4 audit: 20 of 32 sign-in failures were THIS, not a real wall,
+# and "needs_you" banned those jobs for good): one more try after the 24 h ledger window.
+BUDGET = {"needs_you": (0, 0), "signin_budget": (1, 25 * 3600), "rejected_incomplete": (1, 6 * 3600), "unverified": (1, 4 * 3600), "answer_not_committed": (1, 2 * 3600),
           "stuck": (2, 2 * 3600), "modal_unknown": (2, 2 * 3600), "other": (2, 3600)}
 
 _lock = threading.Lock()
@@ -124,7 +126,7 @@ def classify_detail(event: str, detail: str) -> str:
         return "other"
     for code, rx in (("rejected_incomplete", r"not accepted|incomplete"), ("external_redirect", r"company'?s? (own )?(site|website)|external redirect|showacp"),
                      ("unverified", r"unverified|no proof|not confirmed"), ("closed", r"no longer accepting|closed|removed|expired|not found|about:blank#blocked|link is empty"),
-                     ("quota", r"daily limit|easy apply limit"), ("needs_you", r"sign in|captcha|security check|needs you|answer:"),
+                     ("quota", r"daily limit|easy apply limit"), ("signin_budget", r"(sign-in|code-mail) budget .{0,30}used up"), ("needs_you", r"sign in|captcha|security check|needs you|answer:"),
                      ("stuck", r"no progress|same click|too many steps|stuck|took over"), ("modal_unknown", r"unknown window|modal")):
         if re.search(rx, d):
             return code

@@ -196,13 +196,22 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   if (uid) { applyingTab[tab.id] = uid; rememberTabJob(tab.id, uid); }
 });
 
+// Every call into the page has a time limit (Dec 4, KPIT: after the eyes clicked a link the page blocked, executeScript never returned and
+// the job froze with no step for 6 minutes). A page that does not answer in 120 s counts as a page error ("frame busy"): the job loop's
+// reload handling looks again, and after 3 such errors moves on.
+const IN_TAB_MS = 120000;   // the filler waits for AI answers inside the page (can take ~60-90 s when keys fall back)
+function withLimit(promise, ms, what) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`frame busy: the page did not answer in ${Math.round(ms / 1000)} s (${what})`)), ms); })])
+    .finally(() => clearTimeout(t));
+}
 async function inTab(tabId, func, args = []) {
-  const [res] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+  const [res] = await withLimit(chrome.scripting.executeScript({ target: { tabId }, func, args }), IN_TAB_MS, "script");
   return res?.result;
 }
 
 async function inject(tabId) {
-  await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js", "agent.js"] });
+  await withLimit(chrome.scripting.executeScript({ target: { tabId }, files: ["content.js", "agent.js"] }), IN_TAB_MS, "inject");
 }
 
 async function waitForLoad(tabId, timeout = 15000) {
@@ -412,7 +421,44 @@ async function retryTabs(fn) {
 
 // A normal Chrome window to open job tabs in. With every window closed (Chrome still running in the background),
 // chrome.tabs.create failed with "No current window": 43 jobs in 3 days failed at once, and the failures paused LinkedIn.
+// GOOGLE ACCOUNT (owner, Dec 4): Chrome has several Google accounts signed in and Google opens the FIRST one; Forms / Gmail / Docs pages the
+// extension opens must use the owner's chosen account (setting google_account, sent with every run). Google honours ?authuser=<email>.
+// Tabs we open (and tabs they open: forms.gle redirects, "Apply" links) are corrected on every navigation to a Google app page.
+let GOOGLE_ACCOUNT = "";
+chrome.storage.local.get("google_account").then((v) => { GOOGLE_ACCOUNT = (v && v.google_account) || GOOGLE_ACCOUNT; }).catch(() => {});
+function setGoogleAccount(a) {
+  a = String(a || "").trim();
+  if (a === GOOGLE_ACCOUNT) return;
+  GOOGLE_ACCOUNT = a;
+  chrome.storage.local.set({ google_account: a }).catch(() => {});
+}
+const GOOGLE_APP = /^https:\/\/(docs|mail|drive|forms|calendar|meet|sites)\.google\.com\//i;
+function withGoogleAccount(url) {
+  if (!GOOGLE_ACCOUNT || !GOOGLE_APP.test(url || "")) return url;
+  try {
+    const u = new URL(url);
+    if (u.searchParams.get("authuser") === GOOGLE_ACCOUNT || /\/u\/[^/]*@/.test(u.pathname)) return url;
+    u.searchParams.set("authuser", GOOGLE_ACCOUNT);
+    return u.toString();
+  } catch (e) { return url; }
+}
+const ourTabs = new Set();
+chrome.tabs.onCreated.addListener((tab) => { if (tab.openerTabId && ourTabs.has(tab.openerTabId)) ourTabs.add(tab.id); });
+chrome.tabs.onRemoved.addListener((id) => ourTabs.delete(id));
+chrome.tabs.onUpdated.addListener((id, info) => {
+  if (!info.url || !ourTabs.has(id)) return;
+  const want = withGoogleAccount(info.url);
+  if (want !== info.url) chrome.tabs.update(id, { url: want }).catch(() => {});
+});
+
 async function openJobTab(url, active) {
+  url = withGoogleAccount(url);
+  const id = await openJobTabRaw(url, active);
+  ourTabs.add(id);
+  return id;
+}
+
+async function openJobTabRaw(url, active) {
   const wins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
   const win = wins.find((w) => w.focused) || wins.find((w) => w.state !== "minimized") || wins[0];
   if (!win) {
@@ -497,6 +543,7 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
     let resumeTried = false;
     let lastChatQ = null;
     let naukriNoQ = 0;
+    let naukriSaved = false;   // Save was pressed for the question on screen (lastChatQ)
     let coverTried = false;
     const history = [];
     for (let step = 0; step < (settings.max_steps || 28); step++) {
@@ -623,15 +670,25 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
           const readQ = () => inTab(tabId, () => {
             const box = document.querySelector('[class*="chatbot" i]');
             if (!box) return null;
+            const GREET = /thank you for showing interest|kindly answer all/i;
             const m = [...box.querySelectorAll('[class*="botMsg" i]')].filter((x) => x.getClientRects().length);
-            return m.length ? m[m.length - 1].innerText.trim() : "";
+            const last = m.length ? m[m.length - 1].innerText.trim() : "";
+            if (last && !GREET.test(last)) return last;
+            // Dec 4: the newest question was not a botMsg bubble (drawn with the answer box): the last line of the chat ending in "?"
+            const lines = (box.innerText || "").split(/[\r\n]+/).map((l) => l.trim()).filter((l) => l.length > 8 && !GREET.test(l));
+            const ql = [...lines].reverse().find((l) => /\?\s*$/.test(l));
+            return ql || last;
           }).catch(() => null);
+          // A question is "already answered" only after Save was pressed for it (Dec 4: the question was marked answered when the filler RAN;
+          // a fill that found no answer, or an option clicked by the eyes without Save, left it on screen = "no new question" = set aside).
+          const isOld = (x) => naukriSaved && (x === lastChatQ || (lastChatQ && x.startsWith(lastChatQ)));
+          const GREETQ = /thank you for showing interest|kindly answer all/i;
           let q = await readQ();
-          for (let i = 0; q !== null && i < 16 && (!q || q === lastChatQ || (lastChatQ && q.startsWith(lastChatQ)) || /thank you for showing interest|kindly answer all/i.test(q)); i++) {
+          for (let i = 0; q !== null && i < 16 && (!q || isOld(q) || GREETQ.test(q)); i++) {
             await sleep(500);
             q = await readQ();
           }
-          const stale = q !== null && (!q || q === lastChatQ || (lastChatQ && q.startsWith(lastChatQ)) || /thank you for showing interest|kindly answer all/i.test(q));
+          const stale = q !== null && (!q || isOld(q) || GREETQ.test(q));
           if (stale) {   // no new question: never answer again (a duplicate answer can land on the wrong question); look at the page instead
             if (++naukriNoQ >= 3) {
               const n = await needsYou(tabId, job, "Answer: Naukri shows no new question (check the chat)", "answers", mode);
@@ -644,6 +701,7 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
             continue;
           }
           naukriNoQ = 0;
+          if (q !== lastChatQ) naukriSaved = false;   // a new question: not sent yet
           lastChatQ = q;
         }
         await status(tabId, "Filling the form…");
@@ -667,6 +725,7 @@ async function applyJob(job, settings, mode, resumeTabId = null, token = null) {
       }
       // click
       const target = (snapshot.items || []).find((it) => it.key === decision.key);
+      if (job.source === "Naukri" && target && /^\s*(save|send|submit|next)\b/i.test(target.text || target.label || "")) naukriSaved = true;
       // A form from the job post's own instructions (Google Form...): filled, but YOU check it and submit.
       if (job.review && decision.is_submit) {
         const reason = "Form filled: check the answers and press Submit yourself";
@@ -873,6 +932,7 @@ async function runQueue(start) {
   // Chrome stops idle extension workers after ~30 s; a cheap API call every 20 s keeps this run alive.
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
   const { queue, settings, mode } = start;
+  if (settings && settings.google_account !== undefined) setGoogleAccount(settings.google_account);
   const parked = new Map();  // uid -> { job, tabId, kind, reason, since, resume }
   let polling = false;
   const poller = mode === "single" ? null : setInterval(async () => {

@@ -97,6 +97,14 @@ def naukri_passes(prefs: dict) -> list[str]:
 _LI_SECONDS = POSTED_WITHIN_DAYS * 24 * 3600
 # Most valuable first: searches run in this order while the daily budget lasts. Each title is its
 # own search: one combined "A OR B" search returned only ~300 jobs a day vs ~585 for "AI Engineer" alone.
+# ⭐ priority (Dec 3 2026 review, docs/TARGET_COMPANIES.md): companies with an explicit fresher opening in our own data since Nov 10
+# (freshers welcome / graduate / trainee / associate title; 2027-batch-only posts not counted). The star also needs the JOB to be a
+# fresher job. NTT DATA is out: a director told the owner that fresher hiring is frozen. Not starred = still read and alerted normally.
+PRIORITY_COMPANIES = ["IBM", "Capgemini", "Accenture", "Infosys", "Wipro", "Cognizant", "CGI", "HCLTech", "Optum", "American Express",
+                      "Citi", "Fidelity International", "Siemens", "Tata Technologies", "L&T Technology Services", "Zycus",
+                      "Cornerstone OnDemand", "EXL", "Honeywell", "NatWest Group"]
+PRIORITY_TITLE = (r"\bfreshers?\b|\btrainee\b|\bgraduate\b|\bgenc\b|\bturbo\b|entry[ -]level|campus|\bjunior\b|\bjr\b|new grad|early career|"
+                  r"\bassociate (?:system|software|developer|engineer|application|data|quality)|\bengineer i\b|analyst programmer")
 # Companies whose fresher jobs can't be found on their own career pages (IBM, NTT DATA, Cognizant: JS apps / links only,
 # docs/TARGET_COMPANIES.md) but ARE listed on LinkedIn, whose Apply button then redirects to the company page.
 # One company-filtered LinkedIn search each (f_C = LinkedIn company id, from the guest typeahead), every
@@ -484,6 +492,10 @@ DEFAULT_PREFS = {
     # Cities to search (e.g. ["Pune", "Bangalore", "Remote"]). Empty = all of India. Sent to every
     # board's search, so Apify only returns (and charges for) jobs there; "Remote" adds remote jobs.
     "locations": [],
+    # Cities you want, as a free FILTER (the searches stay India-wide, so far-away exceptions still arrive). Far away = only a priority
+    # company or a stated salary >= far_min_lpa (LPA): AI check + alert, never auto-applied. Empty = no filter.
+    "accept_cities": [],
+    "far_min_lpa": 8,
     # Public Telegram channels with job posts (names or t.me links), e.g. ["FreshersJobsUpdates"].
     "telegram_channels": [],
     # Telegram alerts (bot token = key TELEGRAM_BOT_TOKEN): the chat that gets them, set by "Connect".
@@ -494,8 +506,10 @@ DEFAULT_PREFS = {
 # Other spellings of a city, used when checking a job's location text.
 CITY_ALIASES = {
     "bangalore": ["bangalore", "bengaluru"], "bengaluru": ["bangalore", "bengaluru"],
+    "pune": ["pune", "pimpri", "chinchwad", "hinjewadi", "hinjawadi"], "hyderabad": ["hyderabad", "secunderabad"],
+    "ahmedabad": ["ahmedabad", "ahmadabad", "gandhinagar"],
     "gurgaon": ["gurgaon", "gurugram"], "gurugram": ["gurgaon", "gurugram"],
     "delhi": ["delhi", "ncr"], "new delhi": ["delhi", "ncr"], "ncr": ["delhi", "ncr", "noida", "gurgaon", "gurugram"],
-    "mumbai": ["mumbai", "bombay", "thane"], "chennai": ["chennai", "madras"],
+    "mumbai": ["mumbai", "bombay", "thane"], "surat": ["surat"], "chennai": ["chennai", "madras"],
     "kolkata": ["kolkata", "calcutta"], "trivandrum": ["trivandrum", "thiruvananthapuram"],
 }

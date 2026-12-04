@@ -48,6 +48,8 @@ SYSTEM = (
     "or you are already signed in. Prefer Save/Next/Continue over Save as Draft. Press the final Submit only when every required field is filled and "
     "the page is the last review/submit step. Never click Cancel, Back, Delete, Withdraw, social sign-ins, or ads. 'button' must be the visible text of "
     "a listed button exactly; use '' when not clicking.\n"
+    "SYSTEM FACTS: the resume FILE is available and is uploaded by the system (never ask for it); portal passwords are generated and stored by the "
+    "system (never ask for one); e-mailed codes and links are read from Gmail (use get_code).\n"
     "CHECKBOXES: to tick one, give its own label as the field label and value 'true' (one entry per box to tick); tick only what the facts support.")
 
 
@@ -132,17 +134,22 @@ def page_view(snap: dict) -> str:
     for f in snap.get("fields", [])[:40]:
         opts = f" options={f['options'][:8]}" if f.get("options") else ""
         fields.append(f"- [{f['kind']}] '{f['label'][:70]}' {'REQUIRED ' if f.get('required') else ''}value={'(set)' if f.get('value') else '(empty)'}{' INVALID' if f.get('invalid') else ''}{opts}")
-    buttons = [f"'{b['text'][:40]}'{' (disabled)' if b.get('disabled') else ''}" for b in snap.get("buttons", [])[:25]]
+    buttons = [f"'{b['text'][:40]}'{' (disabled)' if b.get('disabled') else ''}{' (SELECTED)' if b.get('pressed') else ''}" for b in snap.get("buttons", [])[:25]]
     return (f"URL: {snap.get('url', '')[:140]}\nTITLE: {snap.get('title', '')[:80]}\nHEADINGS: {snap.get('headings', [])[:4]}\n"
             f"ERRORS: {snap.get('errors', [])[:4]}\nFIELDS:\n" + ("\n".join(fields) or "(none)") + f"\nBUTTONS: {', '.join(buttons) or '(none)'}\n"
             f"TEXT: {re.sub(chr(92) + 's+', ' ', snap.get('text', ''))[:700]}")
+
+
+def _aria(snap: dict) -> str:
+    from .plan import aria_block
+    return aria_block(snap)
 
 
 def decide(ai, job: dict, profile_text: str, mem: dict[str, Any], snap: dict) -> dict[str, Any] | None:
     hist = "\n".join(f"{i + 1}. {h.get('page', '')[:60]} | did: {h.get('action', '')[:90]} | then: {h.get('result', '')[:100]}" for i, h in enumerate(mem["history"][-8:]))
     user = (f"GOAL: apply to '{job.get('title', '')}' at '{job.get('company', '')}'.\n\nCANDIDATE FACTS:\n{profile_text}\n\n"
             f"FACTS ABOUT THIS PORTAL: {json.dumps(mem['facts'], ensure_ascii=False)[:900]}\n\nHISTORY (oldest first):\n{hist or '(none yet)'}\n\n"
-            f"CURRENT PAGE:\n{page_view(snap)}")
+            f"CURRENT PAGE:\n{page_view(snap)}" + ("\n" + _aria(snap)))
     try:
         res = ai(SYSTEM, user, SCHEMA)
     except Exception:  # noqa: BLE001
@@ -161,7 +168,8 @@ def validate(act: dict[str, Any], snap: dict, mem: dict[str, Any]) -> tuple[bool
         want = (act.get("button") or "").strip().lower()
         if want not in names:
             return False, f"button '{want}' is not on the page"
-        if re.search(r"cancel|back|delete|withdraw|discard|google|facebook|linkedin|apple|remove", want):
+        from .plan import BLOCKED as _BLOCKED
+        if _BLOCKED.search(want):
             return False, f"'{want}' is not allowed"
         recent = [h for h in mem["history"][-4:] if h.get("action") == f"click {want}" and h.get("result", "").startswith("same page")]
         if len(recent) >= 2:

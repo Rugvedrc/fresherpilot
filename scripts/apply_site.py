@@ -51,6 +51,36 @@ def local_ai(system: str, user: str, schema: dict):
     return json.loads(content).get("r")
 
 
+def _free_profile(profile: Path) -> bool:
+    """Close Chrome processes whose command line names THIS profile folder (leftovers of an earlier runner), then remove Chrome's stale lock
+    files. Returns True when something was freed. Never touches a Chrome started on any other profile (the owner's own browser)."""
+    import subprocess
+
+    if sys.platform != "win32":
+        return False
+    freed = False
+    try:
+        needle = str(profile).replace("'", "''")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('"
+                              + needle + "') } | ForEach-Object { $_.ProcessId }"], capture_output=True, text=True, timeout=30).stdout
+        pids = [int(x) for x in out.split() if x.strip().isdigit()]
+        for pid in pids:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+        freed = bool(pids)
+        if pids:
+            time.sleep(1.5)
+    except Exception:  # noqa: BLE001
+        pass
+    for lock in ("lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            (profile / lock).unlink()
+            freed = True
+        except OSError:
+            pass
+    return freed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
@@ -112,14 +142,23 @@ def main() -> int:
         # The runner's OWN Chrome profile (users/<id>/chrome_profile): it stays signed in to the owner's Google account (signed in once by hand with
         # `python -m scripts.google_signin`), so "Sign in with Google" on any portal just picks the account: no password typed, no Google security
         # check. Cookies of every portal persist in it too. If the profile cannot be opened (a stale Chrome holds it) a temporary one is used.
-        try:
-            ctx = p.chromium.launch_persistent_context(str(ud / "chrome_profile"), channel="chrome", headless=a.headless,
-                                                       args=["--disable-blink-features=AutomationControlled"], ignore_default_args=["--enable-automation"],
-                                                       viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata")
-            print("using the runner's own Chrome profile (signed in to Google once)", flush=True)
-        except Exception as exc:  # noqa: BLE001
-            print(f"own Chrome profile not available ({str(exc)[:60]}): temporary profile", flush=True)
-            ctx = None
+        for attempt in (0, 1):
+            try:
+                ctx = p.chromium.launch_persistent_context(str(ud / "chrome_profile"), channel="chrome", headless=a.headless,
+                                                           args=["--disable-blink-features=AutomationControlled"], ignore_default_args=["--enable-automation"],
+                                                           viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata")
+                print("using the runner's own Chrome profile (signed in to Google once)", flush=True)
+                break
+            except Exception as exc:  # noqa: BLE001
+                ctx = None
+                # Dec 4 audit: 15 of 43 runs fell back to a temporary profile (no saved logins) because a Chrome left over from an earlier runner
+                # still held THIS profile folder ("Target page, context or browser has been closed" = Chrome handed the launch to that process).
+                # Only Chrome processes started on the runner's own profile folder are closed; the owner's normal Chrome uses another folder.
+                if attempt == 0 and _free_profile(ud / "chrome_profile"):
+                    print("closed a leftover runner Chrome that held the profile: trying again", flush=True)
+                    continue
+                print(f"own Chrome profile not available ({str(exc)[:60]}): temporary profile", flush=True)
+                break
         if ctx is None:
             try:   # the real Chrome (visible): far fewer bot challenges than the bundled headless Chromium
                 browser = p.chromium.launch(channel="chrome", headless=a.headless, args=["--disable-blink-features=AutomationControlled"],
@@ -197,7 +236,11 @@ def main() -> int:
         save_session()
         if detail.startswith("DRY RUN"):   # keep what the final review page said, so what was filled can be checked afterwards
             try:
-                (ud / "site_shots" / (re.sub(r"[^A-Za-z0-9_-]+", "_", a.uid or "job") + "_review.txt")).write_text(run.page.inner_text("body")[:12000], encoding="utf-8")
+                vals = run.page.evaluate("""() => [...document.querySelectorAll('input:not([type=hidden]):not([type=password]),select,textarea')].map(e => {
+                    const v = e.tagName === 'SELECT' ? (e.options[e.selectedIndex] || {}).text : (e.type === 'checkbox' || e.type === 'radio' ? (e.checked ? 'checked' : '') : e.value);
+                    return v ? ((e.labels && e.labels[0] && e.labels[0].innerText) || e.name || e.getAttribute('aria-label') || '').trim().slice(0, 60) + ': ' + String(v).slice(0, 200) : ''; }).filter(Boolean).join('\\n')""")
+                (ud / "site_shots" / (re.sub(r"[^A-Za-z0-9_-]+", "_", a.uid or "job") + "_review.txt")).write_text(
+                    run.page.inner_text("body")[:12000] + "\n\n=== FORM VALUES ===\n" + str(vals or "")[:8000], encoding="utf-8")
             except Exception:  # noqa: BLE001
                 pass
         print("RESULT " + json.dumps({"status": status, "detail": detail[:500], "steps": run.steps[-12:]}), flush=True)

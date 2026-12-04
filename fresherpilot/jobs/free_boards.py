@@ -316,6 +316,18 @@ _NK_SEARCH = "https://www.naukri.com/jobapi/v3/search"
 _NK_JOB = "https://www.naukri.com/jobapi/v4/job/"
 
 
+def naukri_company_link(job_id: str) -> str:
+    """The company's own apply page for a Naukri "apply on company site" job (`applyRedirectUrl` of the job details: a READ of the
+    public job API). Never `companyApplyUrl`: that is Naukri's apply action. '' when there is none."""
+    try:
+        from curl_cffi import requests as _cr
+        d = _nk_get(_cr.Session(impersonate="chrome"), _NK_JOB + str(job_id), None, str(job_id), "121").get("jobDetails") or {}
+    except Exception:  # noqa: BLE001
+        return ""
+    url = str(d.get("applyRedirectUrl") or "").strip()
+    return url if url.startswith("http") and "naukri.com" not in url else ""
+
+
 def _nk_session():
     from curl_cffi import requests as cr
 
@@ -723,6 +735,11 @@ def unshorten(url: str) -> str:
         return url
 
 
+_APPLY_HOST = re.compile(r"joinsuperset\.com/.*(job|profile)|myworkdayjobs\.com|myworkdaysite\.com|greenhouse\.io|lever\.co/|ashbyhq\.com|smartrecruiters\.com|"
+                         r"icims\.com|taleo\.net|successfactors\.(com|eu)|oraclecloud\.com/hcmUI|darwinbox\.(in|com)|keka\.com/careers|zohorecruit|"
+                         r"freshteam\.com|turbohire\.co|forms\.gle/|docs\.google\.com/forms|naukri\.com/job-listings|unstop\.com/(jobs|o/)", re.I)
+
+
 def resolve_blog(url: str) -> dict[str, str] | None:
     """For a job-blog link: {"url": official apply link, "description": job details}. None when the
     link isn't a known job blog or the page can't be read (the post is then used as it is)."""
@@ -744,6 +761,14 @@ def resolve_blog(url: str) -> dict[str, str] | None:
                 official = href
                 break
             official = official or (href if re.search(r"\bapply\b", text, re.I) else "")
+    if not official:
+        # the apply button can sit behind the blog's ad gate with no "Apply" text (Dec 4, KPIT: the Superset link was in the page but the
+        # job kept the blog URL, and the agent met a "view a short ad" wall). A link to an application platform IS the apply link.
+        for a in soup.select("a[href]"):
+            href = a["href"]
+            if href.startswith("http") and _APPLY_HOST.search(href):
+                official = href
+                break
     for t in soup(["nav", "footer", "aside", "header", "script", "style", "form"]):
         t.decompose()
     blocks = soup.find_all(["div", "article", "main", "section"])
