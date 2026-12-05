@@ -75,11 +75,17 @@ def sign_in(run, snap: dict):
 
 def _flow(run, snap, btn, email, pw):
     run.press(snap, btn)
-    end = time.time() + 150
+    t0 = time.time()
+    end = t0 + 150
     typed_email = typed_pw = False
+    seen = False
     while time.time() < end:
         run.page.wait_for_timeout(1500)
         gp = _google_page(run.ctx)
+        if gp is None and not seen and time.time() - t0 > 20:
+            # Dec 5 Ensemble: the button opened nothing and 150 s went by waiting for a Google page that never came
+            return "needs_you", "the Google sign-in page never opened"
+        seen = seen or gp is not None
         if gp is None:
             if typed_email or typed_pw:
                 run.log("Google sign-in finished, back on the portal")

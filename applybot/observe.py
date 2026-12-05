@@ -160,6 +160,37 @@ _ENRICH_JS = """e => {
     const t = l && (l.innerText || l.textContent || '').replace(/\\s+/g, ' ').trim();
     if (t) { q = t.slice(0, 140); break; }
   }
+  // a control with NO name of its own and no labelled block: the short text right before it or before one of its wrappers is its question
+  // (Dec 5 DataArt "Level*": <div>Level*</div><div><div><input role=combobox></div></div>; the model saw an unnamed combobox and left it)
+  // "named" = a NON-EMPTY name (DataArt's Level input has a <label for> whose text is empty: the browser names it "")
+  const txt = x => ((x && (x.innerText || x.textContent)) || '').replace(/\\s+/g, ' ').trim();
+  const named = (e.getAttribute('aria-label') || '').trim() || (e.getAttribute('title') || '').trim()
+      || (e.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => txt(e.ownerDocument.getElementById(id))).join('')
+      || [...(e.labels || [])].map(l => txt(l).replace(/choose from list|select( one)?|please select/ig, '').trim()).join('');
+  // a <label for=id> pointing at an element that cannot be labelled (a <span>/<div> combobox: Select2, custom widgets): the browser ignores it,
+  // the question is still that label (form lab: Select2 "Nationality" had no name and the no-question rule refused it)
+  if (!q && !named && e.id) { const lf = e.ownerDocument.querySelector('label[for="' + CSS.escape(e.id) + '"]'); if (lf && txt(lf)) q = txt(lf).slice(0, 140); }
+  // its own <label> is the question even when the browser's name is empty (an <input type=button> is named by its VALUE, not its label:
+  // DataArt's "Level*" list)
+  // a name that says nothing about the question ("Month" / "Year" of a split date, "Search", "Select one"): look for the question too
+  // (form lab: the MM / YYYY boxes of "Start date of your most recent job" were filled with the date of BIRTH)
+  const generic = /^(month|year|day|mm|yyyy|dd|search|select( one)?|choose|type to search|enter text)\\*?$/i.test(String(named).trim());
+  if (!q && named && !generic && e.labels && e.labels.length) q = [...e.labels].map(txt).join(' ').replace(/\\s+/g, ' ').trim().slice(0, 140);
+  if (!q && (!named || generic)) {
+    const CTRL = 'input:not([type=hidden]),select,textarea,button,[role=combobox],[role=textbox],[role=checkbox],[role=radio]';
+    let stop = false;
+    for (let a = e, h = 0; a && h < 7 && !q && !stop; a = a.parentElement, h++) {
+      for (let s = a.previousElementSibling; s; s = s.previousElementSibling) {   // empty / hidden siblings (a hidden input, an icon) are skipped
+        const vis = x => !!(x.offsetWidth || x.offsetHeight || x.getClientRects().length) && x.getAttribute('aria-hidden') !== 'true';
+        if ((s.matches(CTRL) && vis(s)) || [...s.querySelectorAll(CTRL)].some(vis)) { stop = true; break; }   // hidden controls (Select2's own <select>) do not count
+        if (!vis(s)) continue;
+        const t = (s.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (!t) continue;
+        if (t.length <= 80) q = t; else stop = true;
+        break;
+      }
+    }
+  }
   // what a search / chip list HOLDS: its input stays empty, the choice is a chip next to it
   let chips = [];
   const cont = e.closest && e.closest('[data-automation-id=multiSelectContainer],[class*=multi i][class*=select i],[class*=tag-input i],[class*=chips i],[class*=token i]');
@@ -167,7 +198,8 @@ _ENRICH_JS = """e => {
       .map(x => (x.innerText || '').replace(/\\s+/g, ' ').trim()).filter(x => x && x.length < 120).slice(0, 12);
   const multi = !!(e.multiple || (e.closest && e.closest('[data-automation-id=multiSelectContainer]')));
   return {tag, type: t, req, inv, err: err.trim().slice(0, 160), ro, ph: (e.getAttribute('placeholder') || '').slice(0, 60),
-          wd: e.getAttribute('data-automation-id') || '', multi, max: e.maxLength > 0 && e.maxLength < 1000 ? e.maxLength : 0, q, chips};
+          wd: e.getAttribute('data-automation-id') || '', multi, max: e.maxLength > 0 && e.maxLength < 1000 ? e.maxLength : 0, q, chips,
+          ce: e.isContentEditable ? (e.innerText || '').trim().slice(0, 200) : null};
 }"""
 
 
@@ -190,6 +222,8 @@ def enrich(page, nodes: list[Node], limit: int = 120) -> None:
             nd.extra["req"] = True
         if nd.extra.get("chips") and not nd.value:   # a search list's choice is its chips
             nd.value = "; ".join(nd.extra["chips"])[:160]
+        if nd.extra.get("ce") and not nd.value:   # a rich-text box (contenteditable) holds its text as children, not as a value: our own
+            nd.value = str(nd.extra["ce"])[:200]   # 'required field empty' gate refused Submit 5 times on a filled one (form lab)
 
 
 def question_of(nodes: list[Node], i: int) -> str:
@@ -233,7 +267,43 @@ def mark_blocks(nodes: list[Node]) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ render: the compact view for the model
+def form_dialogs(nodes: list[Node]) -> list[int]:
+    """Indexes of open dialogs that hold form fields (the application form drawn as a modal). Cookie / info dialogs without fields are not."""
+    return [i for i, n in enumerate(nodes) if n.role in ("dialog", "alertdialog") and any(nodes[j].role in FILLABLE for j in _descendants(nodes, i))]
+
+
+def _sub(nodes: list[Node], keep: list[int]) -> list[Node]:
+    """The nodes at `keep` (tree order) as their own list, parents re-indexed (a parent outside the list = top level)."""
+    pos = {i: k for k, i in enumerate(keep)}
+    out = []
+    for i in keep:
+        n = nodes[i]
+        out.append(Node(role=n.role, name=n.name, ref=n.ref, attrs=n.attrs, value=n.value, depth=n.depth, parent=pos.get(n.parent, -1), extra=n.extra))
+    return out
+
+
 def render(nodes: list[Node], max_chars: int = 9000, max_options: int = 25) -> str:
+    """Compact tree text. While an application form is open as a DIALOG, the dialog comes first and whole; the page behind it follows in the
+    space left, marked as covered (Dec 5 DataArt: the job text filled the 9,000 chars, the dialog's Level / upload / Send never reached the model,
+    and it pressed "Apply for the job" behind the dialog)."""
+    dl = form_dialogs(nodes)
+    if not dl:
+        return _render_all(nodes, max_chars, max_options)
+    inside: set[int] = set()
+    for i in dl:
+        inside.add(i)
+        inside.update(_descendants(nodes, i))
+    head = "- [an application dialog is open: answer and press ONLY its own fields and buttons; the page behind it is covered]\n"
+    top = _render_all(_sub(nodes, sorted(inside)), max(max_chars - 1500, 4000), max_options)
+    rest_budget = max_chars - len(top) - len(head) - 80
+    rest = ""
+    if rest_budget > 400:
+        rest = _render_all(_sub(nodes, [i for i in range(len(nodes)) if i not in inside]), rest_budget, max_options)
+    behind = "\n- (the page behind the dialog, covered:)\n" + "\n".join("  " + x for x in rest.splitlines()) if rest else ""
+    return head + top + behind
+
+
+def _render_all(nodes: list[Node], max_chars: int = 9000, max_options: int = 25) -> str:
     """Compact tree text. Wrappers dropped (children move up), furniture collapsed, refs only on actionable elements, values and states kept."""
     out: list[tuple[int, str, bool]] = []   # (depth, text, important)
     try:
@@ -288,7 +358,7 @@ def render(nodes: list[Node], max_chars: int = 9000, max_options: int = 25) -> s
             txt += f' "{nd.name[:150]}"'
         ex = nd.extra
         q = str(ex.get("q") or "")
-        if q and role in FILLABLE and _norm(q) != _norm(nd.name) and _norm(nd.name) not in _norm(q):
+        if q and role in FILLABLE and (not _norm(nd.name) or (_norm(q) != _norm(nd.name) and _norm(nd.name) not in _norm(q))):   # "" is in every q
             txt += f' (question: "{q[:120]}")'
         attrs = sorted(a for a in nd.attrs if a in KEEP_ATTRS)
         if role in FILLABLE:

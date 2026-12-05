@@ -499,6 +499,12 @@ class Run:
             except Exception as e:  # noqa: BLE001
                 err = str(e)[:80]
                 self.log(f"open attempt {attempt + 1} failed: {err}")
+                if "has been closed" in err:   # the tab was replaced under us (session restore, a popup that took over): open a fresh tab, try again
+                    try:
+                        self.page = self.ctx.new_page()
+                        self.log("the tab was closed while opening the job: opened a new tab")
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.page.wait_for_timeout(3000)
         if err:
             return "failed", "Couldn't open the apply link"
@@ -705,6 +711,16 @@ class Run:
             if same == 0:
                 self.page.wait_for_timeout(7000)   # some checks clear by themselves
                 return None
+            if kind == "captcha" and not getattr(self, "_captcha_prefilled", False) and len(snap.get("fields") or []) > 1:
+                # a FORM with a CAPTCHA box: fill everything the profile answers first (code only, the CAPTCHA box and Submit are never
+                # touched), so the owner only solves the CAPTCHA and presses Submit (form lab: the run stopped with the name still empty)
+                self._captcha_prefilled = True
+                try:
+                    from . import workday
+                    workday.fill_known(self, snap)
+                    return "blocked", "Everything I could fill is filled; solve the CAPTCHA and press Submit in the open window"
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"pre-fill before the CAPTCHA failed: {str(exc)[:80]}")
             return "blocked", "Bot check / CAPTCHA: needs you"
         if kind == "account_exists":   # a previous try already created it: use the password we derive for this portal
             self.created.add(snap["host"])

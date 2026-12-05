@@ -127,9 +127,14 @@ def resolve(fields: list[dict[str, Any]], profile: dict[str, Any], job: dict[str
     out: dict[str, dict[str, Any]] = {}
     ask: list[dict[str, Any]] = []
     specs: dict[str, dict] = {}
+    # a bare "Name" next to its own "Surname / Last name" box is the FIRST name (form lab modal / DataArt: the full name went into "Name")
+    has_last = any(re.search(r"\b(last|family|sur) ?name\b", str(f.get("label") or ""), re.I) for f in fields)
     for f in fields:
         k = f["kind"]
         if k in ("file", "password"):
+            continue
+        if has_last and k == "text" and not f.get("value") and re.fullmatch(r"\s*(your )?name\s*\*?\s*", str(f.get("label") or ""), re.I):
+            out[f["id"]] = {"value": str(((profile.get("personal") or {}).get("first_name")) or ""), "source": "bank"}
             continue
         if f.get("disabled") or f.get("readonly"):
             continue   # the page does not let us type here (auto-filled / locked)

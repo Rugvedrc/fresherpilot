@@ -53,15 +53,16 @@ TOOLS:
 - check {ref, value "true"/"false"}: tick or untick a checkbox / switch. For a radio button use click.
 - click {ref}: buttons, links, radio buttons, Yes/No pills, tabs, an option row of an OPEN list.
 - upload {ref, value "resume"}: attach the resume PDF to a file input or to its own Upload/Attach/Select-file button.
-- key {ref (optional), value "Enter"|"Escape"|"Tab"|"ArrowDown"}.  scroll {ref or "", value "down"|"up"}.  wait {value seconds 1-10}: page still loading.
+- key {ref (optional), value: any key or combination ("Enter", "Escape", "Tab", "Shift+Tab", "ArrowDown", "ArrowUp", "Home", "End", "PageDown", "Space", "Backspace", "Control+A"), a repeat ("ArrowDown x5"), or "type:<text>" to type without clearing (jump inside an open list)}. Use it when fill/click cannot do it (a list that moves only with arrow keys, a widget that confirms on Enter).  scroll {ref or "", value "down"|"up"}.  wait {value seconds 1-10}: page still loading.
 - ask_owner {value: the question}: a REQUIRED fact that is not in FACTS and has no default below. The owner answers; never invent.
 - done {}: ONLY when the page says the application was submitted / received.   give_up {value: reason}: CAPTCHA / page broken / posting closed.
 
 HOW TO WORK:
-- One turn = fill every field you can see that needs a value (as many fill/check actions as you like), then AT MOST ONE click/upload/key as the LAST action (Next / Continue / Save and Continue / Submit / Add / open a list). The page changes after a click: you see it next turn.
+- One turn = fill every field you can see that needs a value (as many fill/check actions as you like), then AT MOST ONE click/upload/key as the LAST action (Next / Continue / Save and Continue / Submit / Add / open a list). The page changes after a click: you see it next turn. Clicks that only ANSWER (a radio, a checkbox, a switch, a Yes/No pill button) are not that one click: answer ALL such questions in the same turn.
 - Always read LAST ACTIONS first. If something failed or changed nothing, do something DIFFERENT (click the list then click the option ref; type a shorter form; use the page's own wording from 'rows offered'; check an error text). Never repeat an action that did not work.
 - Values that are already filled may be wrong (saved profile, autofill): compare with FACTS and correct them.
 - Required fields first. Optional fields only when FACTS answer them. Read-only fields are left alone.
+- An OPTIONAL field (no 'required') that failed once is SKIPPED: leave it empty and move on. Never spend a second try or a turn on an optional field; never let it stop you from pressing Next / Submit.
 - Errors ([INVALID ...] or alerts): fix exactly what they say, then press Next/Submit again in the SAME turn. Many forms refresh their error messages only when the button is pressed, so an old error can still be showing after you fixed the field: if the field now holds a value, press the button.
 - Make each turn count: fill EVERY empty field you can answer on the page in this one turn, then end with the click that moves on. Do not do one field per turn.
 - Dropdowns / lists / search boxes: use fill with the answer (the system opens the list, searches, scrolls and picks the matching row; long lists included). Do NOT open and scroll lists yourself unless fill failed twice for that field; then click the option ref you see.
@@ -81,6 +82,15 @@ FACT RULES:
 - A field marked `profile answer: "..."` already has the vetted answer from the candidate's profile: use exactly it (only change its FORM to fit the field: date format, option wording). Dates for the future (start / availability) are never in the past: today + 14 days unless a profile answer says otherwise.
 - Defaults (never ask for these): current employer/title = most recent work entry, else "Fresher"; current salary = 1 (portals refuse 0), expected salary from FACTS; years of professional experience with a tool = 0 (if 0 is refused, 1); "how did you hear" = Company website / Job board; notice period / start date from FACTS; marketing opt-ins (newsletters, job alerts, SMS, talent community) = No; consents to privacy / terms / "information is true" = tick; diversity questions = the FACTS answers; self-ratings: confident (8/10 core stack Python/AI/ML/data/backend, 7/10 other resume skills).
 - A required free-text question with no fact: 2-4 honest, specific sentences from his real projects and skills."""
+
+
+def _required(nd, label: str = "") -> bool:
+    """Required = the page says so, or its name / question ends with '*' (Dec 5 overlay mock: "Country *" was taken for optional)."""
+    return bool(nd.extra.get("req")) or bool(re.search(r"\*\s*$", (nd.name or "").strip()) or re.search(r"\*\s*$", (label or "").strip()))
+
+
+def _q_key(q: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(q or "").lower()).strip()[:80]
 
 
 def _fmt_results(rows: list[str]) -> str:
@@ -105,6 +115,8 @@ class Agent:
         self.code_filled: set[str] = set()
         self.tier_used = 0
         self.asked: list[str] = []
+        self.filled: dict[str, tuple] = {}         # question -> (value asked, what the field showed after it): the same fill is not run again
+        self.optional_failed: set[str] = set()   # questions of optional fields that failed once: never tried again
         self.vision_ok = bool(_nvidia_keys()) and os.environ.get("APPLYBOT_NO_VISION") != "1"
         self.gemini_ok = bool(os.environ.get("GEMINI_API_KEY")) and os.environ.get("APPLYBOT_NO_GEMINI") != "1"
 
@@ -191,10 +203,99 @@ class Agent:
         return self._execute(acts, nodes, empty_req)
 
     # ------------------------------------------------------------------------------------------------ acting
+    _FACT_Q = re.compile(r"\b(postal|post code|postcode|pin ?code|zip|address|street|city|town|state|province|country|location|phone|mobile|e-?mail|"
+                         r"first name|last name|surname|full name|middle name|date of birth|birth ?date|dob|pan\b|aadha?r|passport|national id|"
+                         r"company|employer|organi[sz]ation|school|university|college|institution|field of study|area of study|branch|speciali[sz]ation|stream|major|job title|position title|"
+                         r"linkedin|github|portfolio|website)", re.I)
+
+    _MONEY_Q = re.compile(r"salary|ctc|compensation|\bpay\b|amount|stipend|lpa|lakh|budget|income|package|expected|current", re.I)
+
+    def _fact_ok(self, question: str, value: str) -> bool:
+        """A short answer to a question about the candidate's own facts must be in those facts (words, or the digits for numbers).
+        ANY answer holding a long number (7+ digits: a phone, an ID) must be one of the facts' numbers, whatever the question says
+        (Dec 5 Knowledgesprint: "ALTERNATE CONTACT NUMBER" got an invented number one digit off the real one; money and dates excepted)."""
+        v = str(value or "").strip()
+        dg = re.sub(r"\D", "", v)
+        if re.fullmatch(r"\s*\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\s*", v):   # a date: only a birth date is a fact to compare (same day / month / year)
+            if re.search(r"birth|dob", question or "", re.I):
+                dob = str(((self.run.profile or {}).get("personal") or {}).get("date_of_birth") or "")
+                return sorted(int(x) for x in re.findall(r"\d+", v)) == sorted(int(x) for x in re.findall(r"\d+", dob))
+            return True
+        if len(dg) >= 7 and len(v) <= 30 and not self._MONEY_Q.search(question or ""):   # a NUMBER answer, not a sentence holding numbers
+            if not getattr(self, "_facts_lc", ""):
+                self._fact_ok("city", "x")   # builds the facts text
+            nums = set(re.findall(r"\d{5,}", re.sub(r"[\s()+-]", "", getattr(self, "_facts_lc", ""))))
+            return any(dg.endswith(n) or n.endswith(dg) for n in nums)
+        if not v or len(v) > 80 or not self._FACT_Q.search(question or "") or v.lower() in ("fresher", "n/a", "na", "none", "not applicable", "nil", "-"):
+            return True
+        if re.match(r"^(yes|no)\b", v, re.I):   # a Yes / No choice ("Yes - I hold citizenship") is an answer, not a personal fact to look up
+            return True
+        if not getattr(self, "_facts_lc", ""):
+            from .plan import facts_text
+            try:
+                self._facts_lc = facts_text(self.run.profile, 6000).lower()
+                from .actions import PLACE_ALIASES   # the other names of the candidate's own places / degrees count as his facts
+                self._facts_lc += " " + " ".join(y for x, y in PLACE_ALIASES if x in self._facts_lc)
+            except Exception:  # noqa: BLE001
+                return True   # no facts to compare with: the prompt's own rule stands
+        facts = self._facts_lc
+        digits = re.sub(r"\D", "", v)
+        if len(digits) >= 5:   # a number (pincode, phone, id): its digits must be one of the facts' numbers ("+91 ..." prefixes allowed)
+            nums = set(re.findall(r"\d{5,}", re.sub(r"[\s()+-]", "", facts)))
+            return any(digits.endswith(n) or n.endswith(digits) for n in nums)
+        def has(x: str) -> bool:
+            return all(w in facts for w in re.findall(r"[a-z0-9]{3,}", x.lower()))
+        if has(v):
+            return True
+        try:   # another written form of a fact (Aurangabad = Chhatrapati Sambhajinagar, Bengaluru = Bangalore) is the same fact
+            from .actions import value_variants
+            return any(has(x) for x in value_variants(v))
+        except Exception:  # noqa: BLE001
+            return False
+
+    _SCHOOL = re.compile(r"\b(xii|x|hsc|ssc|10th|12th|class|school|secondary|junior college|intermediate|matric)\b", re.I)
+
+    def _school_add(self, nd, nodes: list[observe.Node]) -> bool:
+        """True for an 'Add (another) education' click when the page already holds one education block per college degree of the candidate."""
+        name = f"{nd.name or ''} {nd.extra.get('q') or ''}"
+        if not re.search(r"\beducation\b", name, re.I) or not re.search(r"\badd\b|^\s*education\s*$", name, re.I):
+            return False
+        edu = (self.run.profile or {}).get("education") or []
+        degrees = [e for e in edu if not self._SCHOOL.search(f"{e.get('degree', '')} {e.get('level', '')} {e.get('institution', '')}")]
+        blocks = sum(1 for n in nodes if n.role in observe.FILLABLE
+                     and re.search(r"school|university|college|institution", f"{n.name} {n.extra.get('q') or ''}", re.I))
+        return blocks >= max(1, len(degrees))
+
+    def _option_ok(self, nd, nodes: list[observe.Node]) -> bool:
+        """A list row clicked by hand: its text must pass the facts check for the question of the list it belongs to (the open control)."""
+        try:
+            opener = next((i for i, n in enumerate(nodes) if n.role in ("combobox", "button") and "expanded" in n.attrs), None)
+            q = observe.question_of(nodes, opener) if opener is not None else ""
+            return self._fact_ok(q, nd.name or nd.value or "") if q else True
+        except Exception:  # noqa: BLE001
+            return True
+
     def _execute(self, acts: list[dict], nodes: list[observe.Node], empty_req: list[observe.Node]):
         run, page = self.run, self.run.page
         refs = observe.by_ref(nodes)
         # at most ONE page-changing action, and it goes last (a click in the middle would act on a page the later actions never saw)
+        def _answer_click(a: dict) -> bool:
+            """A click that only ANSWERS (a radio, a checkbox, a switch, a Yes/No pill): it never changes the page, so several may go in one turn
+            like fills (form lab: 5 radio questions took 5 turns of ~7 s because each click was 'the one click of the turn')."""
+            if a.get("tool") != "click":
+                return False
+            n = refs.get(str(a.get("ref") or "").strip().strip("[]"))
+            if n is None:
+                return False
+            if n.role in ("radio", "checkbox", "switch"):
+                return True
+            if n.role == "button" and ("pressed" in n.attrs or "pressed=mixed" in n.attrs or any(x.startswith("pressed") for x in n.attrs)):
+                return True
+            par = nodes[n.parent] if 0 <= n.parent < len(nodes) else None
+            return bool(n.role == "button" and par is not None and par.role in ("group", "radiogroup") and re.match(r"^(yes|no)\b", n.name or "", re.I))
+
+        answers_first = [a for a in acts if _answer_click(a)]
+        acts = [a for a in acts if not _answer_click(a)]
         changers = [a for a in acts if a.get("tool") in tools.CHANGES_PAGE]
         if len(changers) > 1:
             first = changers[0]
@@ -202,6 +303,7 @@ class Agent:
             self.results.append(f"only one click/upload/key per turn: did '{first.get('tool')} {first.get('ref')}' and dropped the other {len(changers) - 1}")
         else:
             acts = [a for a in acts if a.get("tool") not in tools.CHANGES_PAGE] + changers
+        acts = answers_first + acts   # answer clicks (radios, ticks, Yes/No pills) go with the fills, before the one page-changing click
         url0 = page.url
         dialog0 = observe.dialog_open(nodes)
         cur_nodes = nodes
@@ -235,6 +337,12 @@ class Agent:
                 continue
             if i > 0:   # look again before every further action: the page may have redrawn
                 cur_nodes = observe.parse(observe.tree(page))
+                # keep what enrich() learned (question, required, type...) for elements that are still there: refs are stable while an
+                # element lives. Without it the 2nd action of a batch saw no question and an unlabelled-box rule refused a real field.
+                learned = {n.ref: n.extra for n in nodes if n.ref and n.extra}
+                for n in cur_nodes:
+                    if n.ref in learned:
+                        n.extra = dict(learned[n.ref])
                 if page.url != url0 or observe.dialog_open(cur_nodes) != dialog0:
                     self.results.append(f"stopped before '{tool} {ref}': the page changed under the batch (look at it again)")
                     break
@@ -244,10 +352,47 @@ class Agent:
                 self.results.append(f"{tool} [{ref}]: no such element on the page now (use a ref from the CURRENT PAGE)")
                 continue
             label = (observe.question_of(cur_nodes, cur_nodes.index(nd)) if nd else "") or (nd.name if nd else "")
-            if tool == "fill":
-                r = tools.fill(run, ref, value, required=bool(nd.extra.get("req")), label=f"{nd.name} {label}")
+            if tool == "fill" and not (nd.name or "").strip() and not str(nd.extra.get("q") or "").strip() and not (label or "").strip() \
+                    and not _required(nd, label):
+                # a box with NO question at all is never filled (what would the answer mean?): form lab traps page, the model put the first
+                # name into an unlabelled optional box. A required one stays allowed (the model may read its meaning from the page around it).
+                r = {"ok": False, "detail": "this box has no question (no label): an optional box without a question is left empty"}
+            elif tool == "fill" and not self._fact_ok(f"{nd.name} {label}", value):
+                # Dec 5 Ensemble: the model typed Postal Code "411030" with no pincode in the profile (the old runner's facts guard was never
+                # wired into the loop). A personal / factual answer must be the candidate's own.
+                r = {"ok": False, "detail": f"{value[:40]!r} is not in the candidate's facts: never invent it (use ask_owner if it is required, "
+                                            f"leave it empty if it is optional)"}
+            elif tool == "fill" and not _required(nd, label) and (_q_key(label or nd.name) + "=" + _q_key(value) in self.optional_failed
+                                                                 or sum(1 for k in self.optional_failed if k.startswith(_q_key(label or nd.name) + "=")) >= 2) \
+                    and not re.search(r"skill|technolog|tools?\b", label or nd.name or "", re.I):
+                # owner, Dec 5: "if you are stuck on a form field that is not compulsory, skip it"
+                r = {"ok": False, "detail": "optional field that already failed once: skipped (leave it empty and move on)"}
+            elif tool == "fill" and nd.value and self.filled.get(_q_key(label or nd.name)) == (value, nd.value):
+                # Dec 5 wd_other: the field already held 'Other - India' from this exact fill, the page's OLD error was still showing, and the
+                # same fill ran 4 times (~40 s each). The error refreshes when Save / Next is pressed.
+                r = {"ok": True, "detail": f"already holds {nd.value[:50]!r} from this same answer: not filled again (an old error refreshes on Save / Next)"}
+            elif tool == "fill":
+                r = tools.fill(run, ref, value, required=_required(nd, label), label=f"{nd.name} {label}")
+                if not r.get("ok") and not _required(nd, label):   # one value that failed is not tried again; a 3rd different value is not tried
+                    self.optional_failed.add(_q_key(label or nd.name) + "=" + _q_key(value))
+                if r.get("ok"):
+                    try:
+                        now = observe.by_ref(observe.parse(observe.tree(page))).get(ref)
+                        if now is not None and now.value:
+                            self.filled[_q_key(label or nd.name)] = (value, now.value)
+                    except Exception:  # noqa: BLE001
+                        pass
             elif tool == "check":
                 r = tools.check(run, ref, value)
+            elif tool == "click" and self._school_add(nd, cur_nodes):
+                # Dec 5 Ensemble: the model added Class XII / X blocks to a Workday education section that only needs the degree; the school
+                # "Field of Study" list had no "Science" row and the page then refused the step for good.
+                r = {"ok": False, "detail": "the education section already has a block for every college degree in FACTS: school rows (XII / X) are "
+                                            "not added unless the form asks for school specifically. Fill the existing block(s) and move on"}
+            elif tool == "click" and nd.role == "option" and not self._option_ok(nd, cur_nodes):
+                # a row picked by hand is an ANSWER: the same facts check as a typed one (form lab: "Computer Science" clicked for Area of study)
+                r = {"ok": False, "detail": f"'{(nd.name or '')[:40]}' does not match the candidate's facts for this question: choose the row that means the fact, "
+                                            f"or use fill with the fact (the system opens sub-lists and searches)"}
             elif tool == "click":
                 er = [(n.name or n.role)[:40] for n in observe.empty_required(self._look(page))] if tools.FINAL_RX.match(nd.name or "") else []
                 r = tools.click(run, ref, nd.name or nd.value or "", er)

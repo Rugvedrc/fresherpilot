@@ -108,8 +108,13 @@ def alias_match(value: str, options: list[str]) -> str:
             continue
         if a != v and not vt <= set(re.findall(r"[a-z0-9]+", a)) and len(v.replace(".", "").replace(" ", "")) > 4:
             continue
+        def lead_ok(n: str) -> bool:   # words BEFORE the alias name another thing ("Actuarial Science" is not "Science", Dec 5 Ensemble)
+            m = re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", n)
+            lead = {w for w in re.findall(r"[a-z]{3,}", n[:m.start()])} if m else set()
+            return lead <= (vt | set(re.findall(r"[a-z0-9]+", a)) | {"the", "and"})
+
         hits = [o for o, n in norm.items() if re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", n)
-                and bool(neg.search(n)) == bool(neg.search(v))]
+                and bool(neg.search(n)) == bool(neg.search(v)) and lead_ok(n)]
         if len(hits) == 1:
             return hits[0]
         if len(hits) > 1:

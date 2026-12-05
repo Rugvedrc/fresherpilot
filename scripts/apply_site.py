@@ -68,8 +68,19 @@ def _free_profile(profile: Path) -> bool:
         for pid in pids:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
         freed = bool(pids)
+        # wait until they are really GONE: a Chrome tree takes seconds to die, and a new Chrome started meanwhile hands itself to the dying one
+        # and closes with it (Dec 5 Genpact: "The Chrome window was closed before the application finished" 12 s after this)
+        for _ in range(30):
+            if not pids:
+                break
+            left = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                   "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('"
+                                   + needle + "') } | Measure-Object | ForEach-Object { $_.Count }"], capture_output=True, text=True, timeout=30).stdout.strip()
+            if left in ("", "0"):
+                break
+            time.sleep(0.5)
         if pids:
-            time.sleep(1.5)
+            time.sleep(1.0)
     except Exception:  # noqa: BLE001
         pass
     for lock in ("lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"):
@@ -79,6 +90,21 @@ def _free_profile(profile: Path) -> bool:
         except OSError:
             pass
     return freed
+
+
+def _clean_exit_mark(profile: Path) -> None:
+    """Chrome that was force-closed marks its profile "Crashed" and RESTORES the old session on the next start, replacing the tab the runner
+    holds (Dec 5: Genpact "Target page, context or browser has been closed" 3 s into goto). Mark the last exit as clean before each launch."""
+    pref = profile / "Default" / "Preferences"
+    try:
+        d = json.loads(pref.read_text(encoding="utf-8"))
+        prof = d.setdefault("profile", {})
+        if prof.get("exit_type") != "Normal" or prof.get("exited_cleanly") is not True:
+            prof["exit_type"] = "Normal"
+            prof["exited_cleanly"] = True
+            pref.write_text(json.dumps(d), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
 
 
 def main() -> int:
@@ -144,9 +170,19 @@ def main() -> int:
         # check. Cookies of every portal persist in it too. If the profile cannot be opened (a stale Chrome holds it) a temporary one is used.
         for attempt in (0, 1):
             try:
+                _clean_exit_mark(ud / "chrome_profile")
                 ctx = p.chromium.launch_persistent_context(str(ud / "chrome_profile"), channel="chrome", headless=a.headless,
-                                                           args=["--disable-blink-features=AutomationControlled"], ignore_default_args=["--enable-automation"],
+                                                           args=["--disable-blink-features=AutomationControlled", "--hide-crash-restore-bubble",
+                                                                 "--disable-session-crashed-bubble"], ignore_default_args=["--enable-automation"],
                                                            viewport={"width": 1366, "height": 850}, locale="en-IN", timezone_id="Asia/Kolkata")
+                try:   # the window must be alive: a Chrome that handed itself to a dying leftover is closed already
+                    (ctx.pages[0] if ctx.pages else ctx.new_page()).evaluate("1")
+                except Exception as exc2:  # noqa: BLE001
+                    try:
+                        ctx.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise RuntimeError(f"the new Chrome window died at once ({str(exc2)[:60]})") from exc2
                 print("using the runner's own Chrome profile (signed in to Google once)", flush=True)
                 break
             except Exception as exc:  # noqa: BLE001
@@ -314,6 +350,12 @@ def main() -> int:
                 browser.close()
         except Exception:  # noqa: BLE001
             pass
+    # Real Chrome keeps background processes on the runner's profile after its window closes; the NEXT job then had to kill them and its
+    # relaunched window died with them (Dec 5: Genpact, Amadeus, Knowledgesprint, KPIT all "window closed" in 13 s). Free it now, cleanly.
+    try:
+        _free_profile(ud / "chrome_profile")
+    except Exception:  # noqa: BLE001
+        pass
     return 0
 
 

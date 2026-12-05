@@ -55,11 +55,25 @@ def facts() -> dict:
     return {"ud": ud, "first": str(pe.get("first_name") or ""), "email": str(pe.get("email") or ""), "phone": re.sub(r"\D", "", str(pe.get("phone") or ""))[-10:]}
 
 
-def run_one(job: dict, old: bool, minutes: float) -> dict:
+def app_uid(job: dict) -> str:
+    """The job's id in the app (source:id) from the jobs file, by link, else by title + company. '' = not in the app."""
+    try:
+        f = next(iter(glob.glob(str(ROOT / "users" / "*" / "jobs_cache.json"))))
+        jobs = json.loads(Path(f).read_text(encoding="utf-8")).get("jobs") or []
+    except (StopIteration, OSError, ValueError):
+        return ""
+    hit = [x for x in jobs if x.get("url") == job["url"]] or [x for x in jobs if x.get("title") == job.get("title") and x.get("company") == job.get("company")]
+    return f"{hit[0]['source']}:{hit[0]['id']}" if len(hit) == 1 else ""
+
+
+def run_one(job: dict, old: bool, minutes: float, live: bool = False) -> dict:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "APPLYBOT_LOOP": "0" if old else "1"}
-    uid = "parity_" + re.sub(r"[^A-Za-z0-9_-]+", "_", job.get("uid") or job["url"])[:60]
+    real = app_uid(job) if live else ""
+    uid = real or ("parity_" + re.sub(r"[^A-Za-z0-9_-]+", "_", job.get("uid") or job["url"])[:60])
     cmd = [sys.executable, "-u", "-m", "scripts.apply_site", "--url", job["url"], "--title", job.get("title", ""), "--company", job.get("company", ""),
            "--uid", uid, "--keep", "0"]
+    if live:   # REAL application: press the final Submit, and write the result into the app (applied mark, log, Telegram) under the job's own id
+        cmd += ["--live"] + (["--record"] if real else [])
     t0 = time.time()
     lines: list[str] = []
     try:
@@ -92,7 +106,7 @@ def run_one(job: dict, old: bool, minutes: float) -> dict:
         digits = re.sub(r"\D", "", txt)
         hits = [bool(f["first"]) and f["first"].lower() in txt.lower(), bool(f["email"]) and f["email"].lower() in txt.lower(), bool(f["phone"]) and f["phone"] in digits]
         field_check = f"{sum(hits)}/3"
-    out = {"at": datetime.now().isoformat(timespec="seconds"), "runner": "old" if old else "loop", "company": job.get("company"), "title": job.get("title"),
+    out = {"at": datetime.now().isoformat(timespec="seconds"), "runner": "old" if old else "loop", "live": live, "uid": uid, "company": job.get("company"), "title": job.get("title"),
            "url": job["url"], "family": family(job["url"]), "status": res.get("status", "no result"), "detail": str(res.get("detail", ""))[:300],
            "secs": round(secs), "final_page": str(res.get("detail", "")).startswith("DRY RUN"), "field_check": field_check,
            "turns": sum(1 for x in lines if " agent t" in x), "tier2plus": sum(1 for x in lines if re.search(r" agent t[23] ", x)),
@@ -110,7 +124,7 @@ def report() -> None:
         return
     for r in rows:
         good = r["final_page"] or r["status"] in ("applied", "already_applied")
-        print(f"{r['at'][:16]} {r['runner']:4} {'OK ' if good else '-- '} {r['secs']:4}s turns={r['turns']:<3} {r['family'][:18]:18} {str(r['company'])[:22]:22} "
+        print(f"{r['at'][:16]} {r['runner']:4}{'*' if r.get('live') else ' '} {'OK ' if good else '-- '} {r['secs']:4}s turns={r['turns']:<3} {r['family'][:18]:18} {str(r['company'])[:22]:22} "
               f"{r['status']:10} {r['field_check'] or '':4} {r['detail'][:90]}")
     for runner in ("old", "loop"):
         rr = [r for r in rows if r["runner"] == runner]
@@ -131,6 +145,7 @@ def main() -> int:
     ap.add_argument("--skip", default="", help="regex of companies to skip")
     ap.add_argument("--minutes", type=float, default=12)
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--live", action="store_true", help="REAL applications: press the final Submit and record the result in the app")
     a = ap.parse_args()
     if a.report:
         report()
@@ -144,7 +159,7 @@ def main() -> int:
         jobs = [j for j in jobs if not re.search(a.skip, j.get("company", ""), re.I)]
     for j in jobs[a.start: a.start + a.limit]:
         print(f"\n##### {j.get('company')} | {j.get('title')} | {j['url'][:100]}", flush=True)
-        r = run_one(j, a.old, a.minutes)
+        r = run_one(j, a.old, a.minutes, a.live)
         print(f"##### -> {r['status']} {r['secs']} s turns={r['turns']} final_page={r['final_page']} fields={r['field_check']} | {r['detail'][:160]}", flush=True)
     if not a.start:
         report()

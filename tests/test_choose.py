@@ -37,6 +37,11 @@ window = ["Government Engineering College, Ahmedabad", "College of Engineering, 
 check("cut form never takes another place", c.pick(window, c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar")).text, "")
 check("match_option same", c.match_option("Government Engineering College, Chhatrapati Sambhajinagar", window), "")
 check("cut form, bare row ok", c.pick(["Government Engineering College", "College of Engineering, Pune"], c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar")).text, "Government Engineering College")
+check("renamed short form (DataArt lists only Bengaluru)", c.match_option("Bangalore, Karnataka, India", ["Bengaluru", "Pune"]), "Bengaluru")
+check("renamed short form never takes a different place", c.match_option("Bangalore, Karnataka, India", ["Bengaluru Rural", "Mumbai"]), "")
+check("leading words make another thing (Actuarial Science != Science)", c.match_option("Science", ["Actuarial Science", "Agronomy"]), "")
+check("trailing words qualify", c.match_option("Python", ["Python (Programming Language)", "Java"]), "Python (Programming Language)")
+check("leading words of the value itself are fine", c.match_option("Computer Science", ["B.E. Computer Science", "Mechanical"]), "B.E. Computer Science")
 check("bracket cut never takes another field", c.pick(["Bachelor of Engineering - Computer Science"], c.forms_for("Bachelor of Engineering (Information Technology)")).text, "")
 # 4. an ambiguous short answer with no fact behind it is ambiguous, not a guess
 c.FACTS[:] = []

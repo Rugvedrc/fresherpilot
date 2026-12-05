@@ -80,7 +80,9 @@ JS = r"""
       let up = el.parentElement;
       for (let i = 0; i < 4 && up && !out.some(Boolean); i++, up = up.parentElement) {
         if (q(CTRL, up).filter((c) => c !== el && !el.contains(c) && !c.contains(el)).length > 2) break;   // a container of many fields: labels in it are not ours
-        const ls = q('label,legend,[class*=label i],[data-automation-id*=label i]', up).filter((l) => !l.contains(el) && !l.querySelector(CTRL) && before(l, el) && own(l) && own(l).length < 200);
+        // a <label for=X> of ANOTHER control is that control's question, never ours (form lab: an unlabelled box under "First name" got the first name)
+        const ls = q('label,legend,[class*=label i],[data-automation-id*=label i]', up).filter((l) => !l.contains(el) && !l.querySelector(CTRL) && before(l, el) && own(l) && own(l).length < 200
+                                                                                               && !(l.htmlFor && l.htmlFor !== el.id));
         if (ls.length) out.push(own(ls[ls.length - 1]));
       }
       mark('group');
@@ -95,6 +97,7 @@ JS = r"""
       for (let i = 0; i < 6 && up && !best; i++, up = up.parentElement) {
         for (const c of up.querySelectorAll('label,legend,span,div,p,strong,b,h3,h4,td,th,dt')) {
           if (c.contains(el) || el.contains(c) || c.querySelector(CTRL) || c.closest('button,option,a,[role=listbox],[role=alert],[class*=error i]')) continue;
+          if (c.tagName === 'LABEL' && c.htmlFor && c.htmlFor !== el.id) continue;   // another control's own label
           const t = own(c); if (t.length < 2 || t.length > 80 || /^(required|optional|clear|-?none-?|select( one)?|\*)$/i.test(t)) continue;
           const b2 = c.getBoundingClientRect(); if (b2.width < 2 || b2.height < 2) continue;
           const above = b2.bottom <= r.top + 6 && r.top - b2.bottom < 70 && b2.left < r.right && b2.right > r.left;
@@ -121,10 +124,15 @@ JS = r"""
   const groupLabel = (el) => {
     const g = el.closest('fieldset,[role=radiogroup],[role=group]');
     if (g) { const lg = g.querySelector('legend') || (g.getAttribute('aria-labelledby') && document.getElementById(g.getAttribute('aria-labelledby').split(' ')[0])); if (lg && txt(lg)) return txt(lg); const al = g.getAttribute('aria-label'); if (al) return al; }
+    // climb only while the container is still THIS field (form lab: the MM / YYYY boxes of "Start date of your most recent job" climbed to the
+    // form itself and took the page's first label, "Date of birth", so the date of birth was typed into them)
+    const own = g || el.parentElement;
     let up = el.parentElement;
     for (let i = 0; i < 5 && up; i++, up = up.parentElement) {
+      const others = q(CTRL, up).filter((c) => c !== el && !(own && own.contains(c)) && !(el.name && c.name === el.name));   // same radio group = same field
+      if (others.length) break;
       const l = up.querySelector(':scope > label, :scope > legend, :scope > [class*=label i], :scope > span, :scope > p, :scope > div > label');
-      if (l && !l.contains(el) && txt(l).length > 3 && txt(l).length < 250) return txt(l);
+      if (l && !l.contains(el) && !(l.htmlFor && l.htmlFor !== el.id && !(own && own.querySelector('#' + CSS.escape(l.htmlFor)))) && txt(l).length > 3 && txt(l).length < 250) return txt(l);
     }
     return '';
   };

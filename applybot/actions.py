@@ -13,6 +13,22 @@ OPTION_SEL = ("[role=option], [role=listbox] li, ul[role=listbox] > *, [data-aut
               ".select2-results__option, .Select-option, [class*=option i][role], li[class*=option i], div[class*=menu] [class*=option i], mat-option, .ant-select-item-option, .dropdown-menu li")
 
 
+_LIST_OPEN_JS = """() => {
+  const vis = x => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(x).visibility !== 'hidden'; };
+  return [...document.querySelectorAll('[role=listbox],[role=option],[role=menu],[role=combobox][aria-expanded=true],[aria-haspopup][aria-expanded=true]')].some(x => x.tagName !== 'SELECT' && vis(x));
+}"""
+
+
+def esc(page) -> None:
+    """Escape closes an OPEN list. With nothing open it reaches the page and closes the application dialog itself (Dec 5 DataArt, Nov 12
+    LinkedIn): so it is pressed only while a list / menu is visibly open."""
+    try:
+        if page.evaluate(_LIST_OPEN_JS):
+            page.keyboard.press("Escape")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _norm(t: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.%@ ]+", " ", unicodedata.normalize('NFKD', (t or "")).encode('ascii', 'ignore').decode().lower())).strip()
 
@@ -112,7 +128,16 @@ def set_text(page, loc, value: str) -> bool:
                 loc.evaluate("""(e, v) => { const d = Object.getOwnPropertyDescriptor(e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value');
                     e.focus(); d.set.call(e, v); e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); e.blur(); }""", value)
             got = _read(loc)
-            if _norm(got) == _norm(value) or (re.sub(r"\D", "", value) and re.sub(r"\D", "", got) == re.sub(r"\D", "", value)):
+            if not got and attempt == 0:
+                try:
+                    gone = not loc.evaluate("e => e.isConnected", timeout=1000)
+                except Exception:  # noqa: BLE001
+                    gone = True
+                if gone:   # Workday redraws a box right after typing: the old element is gone, the new one holds the text (the caller reads it
+                    return True   # fresh from the page tree). Retrying here cost ~12 s per field (Dec 5 Amadeus: 18 s per text box).
+            same_digits = (re.sub(r"\D", "", value) and re.sub(r"\D", "", got) == re.sub(r"\D", "", value)
+                           and bool(re.search(r"\d\.\d", value)) == bool(re.search(r"\d\.\d", got)))   # "067" is not "0.67" (Dec 5 Ensemble)
+            if _norm(got) == _norm(value) or same_digits:
                 try:
                     loc.blur()
                 except Exception:  # noqa: BLE001
@@ -215,7 +240,7 @@ def close_open_lists(page) -> None:
         if not _lists_open(page):
             return
         try:
-            page.keyboard.press("Escape")
+            esc(page)
         except Exception:  # noqa: BLE001
             return
         for _ in range(15):
@@ -297,13 +322,13 @@ def read_combo_options(page, loc) -> list[str]:
             if opts:
                 texts = list(dict.fromkeys(t for _, t in opts))[:120]
                 LAST_READ_COMPLETE = len(texts) < 120 and _list_complete(page, len(texts))
-                page.keyboard.press("Escape")
+                esc(page)
                 page.wait_for_timeout(120)
                 if visible_options(page, loc):   # Escape did not close it (toggle-style dropdown): click the control again
                     click(page, loc)
                     page.wait_for_timeout(150)
                 return [t for t in texts if not re.match(r"^(select|choose|please|no (results|items|data|options)|nothing found|loading)", t, re.I)]
-        page.keyboard.press("Escape")
+        esc(page)
     except Exception:  # noqa: BLE001
         pass
     return []
@@ -376,7 +401,7 @@ def pick_in_scrolling_list(page, loc, names: list[str]) -> bool:
         elif found == "nolist":
             break
     try:
-        page.keyboard.press("Escape")
+        esc(page)
     except Exception:  # noqa: BLE001
         pass
     return False
@@ -492,7 +517,11 @@ def set_workday_multiselect(page, loc, value: str, alts: list[str] | None = None
     is_source = bool(_SOURCE_Q.search(q))
     alts = list(alts or []) + [x for x in value_variants(value)[1:] if x not in (alts or [])]
     other_ok = bool(re.search(r"school|university|college|institution|field of study|degree|major", q, re.I))
-    items = [x.strip() for x in re.split(r"[;,]", value) if x.strip()]
+    # one answer that holds a comma ("Government Engineering College, Chhatrapati Sambhajinagar", "Pune, Maharashtra") is ONE item: splitting it
+    # searched the city alone, found no row and ended on "Other", which replaced the right college (Dec 5 college_exact). Commas separate items
+    # only in a list question that is not about a fact, and never when the whole value is one of the candidate's facts.
+    one_fact = other_ok or choose.norm(value) in {choose.norm(f) for f in choose.FACTS} or choose.expand_to_fact(value) != value
+    items = [x.strip() for x in re.split(r";" if one_fact else r"[;,]", value) if x.strip()]
     if not is_source and re.search(r"skill", q, re.I):   # a skills list: any row that IS the skill (choose.skill_row), never the strict one-row rule
         added = sum(1 for sk in items[:15] if wd_add_skill(page, loc, sk) or _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False))
         return added > 0
@@ -542,7 +571,11 @@ def _wd_choose_one(page, loc, value: str, allow_other: bool, allow_existing: boo
         clear_multiselect(page, loc)
         page.wait_for_timeout(300)
     for q in queries:
-        if LEDGER.seen(key, q):
+        # skip a query only when it FAILED before: one that found the row must stay usable (Dec 5 college_exact: the code step had chosen the
+        # exact row, the model filled the field again, the exact query was "seen" and the ladder fell through to Other)
+        if LEDGER.seen(key, q) and LEDGER.tried.get(key, {}).get(choose.norm(q)) not in ("exact", "all words", "other row"):
+            if __import__("os").environ.get("APPLYBOT_DEBUG_PICK"):
+                print(f"[wd1] skip {q!r}: {LEDGER.tried.get(key, {}).get(choose.norm(q))}", flush=True)
             continue
         if over_budget():
             trail.append("time budget used")
@@ -564,9 +597,11 @@ def _wd_choose_one(page, loc, value: str, allow_other: bool, allow_existing: boo
             texts = [t for _, t in opts]
             p = choose.pick(texts, forms, allow_other=is_other)
             trail.append(f"{q[:22]!r}: {len(texts)} rows" + (f" -> {p.why}" if p.text else (f" (tied: {len(p.ambiguous)})" if p.ambiguous else " (no match)")))
+            if __import__("os").environ.get("APPLYBOT_DEBUG_PICK"):
+                print(f"[wd1] {trail[-1]} first={texts[:3]}", flush=True)
             LEDGER.note(key, q, (p.why if p.text else ("tied" if p.ambiguous else f"{len(texts)} rows, none fits")))
             if not p.text:
-                page.keyboard.press("Escape")
+                esc(page)
                 continue
             o = next(o for o, t in opts if t == p.text)
             try:
@@ -576,20 +611,24 @@ def _wd_choose_one(page, loc, value: str, allow_other: bool, allow_existing: boo
             except Exception:  # noqa: BLE001
                 pass
             if not click(page, o):
-                page.keyboard.press("Escape")
+                if __import__("os").environ.get("APPLYBOT_DEBUG_PICK"):
+                    print(f"[wd1] click on {p.text!r} failed", flush=True)
+                esc(page)
                 continue
             page.wait_for_timeout(450)
             held = selected_items(loc)
+            if __import__("os").environ.get("APPLYBOT_DEBUG_PICK"):
+                print(f"[wd1] clicked {p.text!r}, field holds {held}", flush=True)
             if any(choose.same_choice(h, p.text) for h in held):
                 LAST_COMBO = "chose " + p.text[:40] + " (" + p.why + ")"
                 PICKED_FALLBACK = p.why == "other row"
-                page.keyboard.press("Escape")
+                esc(page)
                 return True
             if held:   # a different row went in (a click landed beside the wanted one): take it out, never keep a wrong value
                 clear_multiselect(page, loc)
                 LEDGER.note(key, q + " (click)", "wrong row after click: " + held[0][:30])
                 page.wait_for_timeout(300)
-            page.keyboard.press("Escape")
+            esc(page)
         except Exception:  # noqa: BLE001
             continue
     LAST_COMBO = "no row chosen: " + " | ".join(trail)[:300]
@@ -636,10 +675,10 @@ def _wd_add_one(page, loc, value: str, alts: list[str] | None, fallbacks: bool, 
                     break
                 page.wait_for_timeout(500)
                 if _wd_selected(loc):
-                    page.keyboard.press("Escape")
+                    esc(page)
                     PICKED_FALLBACK = norm_key(v) != norm_key(value) and v in (_WD_SOURCE_FALLBACKS + list(extra or []))
                     return True
-            page.keyboard.press("Escape")
+            esc(page)
         except Exception:  # noqa: BLE001
             continue
     return allow_existing and _wd_selected(loc)
@@ -719,9 +758,9 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
                         except Exception:  # noqa: BLE001
                             own = pick
                         if re.match(r"^(select|choose|please|--)", own, re.I) or not own:
-                            page.keyboard.press("Escape")
+                            esc(page)
                             continue
-                    page.keyboard.press("Escape")   # close the list so it does not cover the next field
+                    esc(page)   # close the list so it does not cover the next field
                     page.wait_for_timeout(120)
                     # READ BACK: the control must now show the chosen row (a click is not proof: a typed filter text or a click beside the row
                     # looked "set" before, Nov 24 audit). A search box that keeps no visible value is accepted only when its list has closed.
@@ -764,12 +803,12 @@ def set_combo(page, loc, value: str, alts: list[str] | None = None) -> bool:
                         if click(page, o2):
                             page.wait_for_timeout(250)
                             if _own_text(loc) and not re.match(r"^(select|choose|please|--)", _own_text(loc), re.I):
-                                page.keyboard.press("Escape")
+                                esc(page)
                                 return True
                     page.keyboard.press("Control+A")
                     page.keyboard.press("Backspace")
             LAST_COMBO = f"{len(opts)} options visible, e.g. " + " | ".join(t[:26] for t in texts[:5]) + f" (input={is_input}, tried {v[:14]})"
-            page.keyboard.press("Escape")
+            esc(page)
         except Exception:  # noqa: BLE001
             continue
     return False
@@ -941,7 +980,7 @@ def choose_fallback(page, loc, wanted: str = "", hint: str = "") -> str:
                 if click(page, o):
                     page.wait_for_timeout(400)
                     try:
-                        page.keyboard.press("Escape")
+                        esc(page)
                     except Exception:  # noqa: BLE001
                         pass
                     return pick
@@ -1075,7 +1114,7 @@ def wd_add_skill(page, loc, skill: str) -> bool:
         texts = [t for _, t in opts]
         row = choose.skill_row(texts, skill)
         if not row:
-            page.keyboard.press("Escape")
+            esc(page)
             return False
         o = next(o for o, t in opts if t == row)
         try:
@@ -1087,7 +1126,7 @@ def wd_add_skill(page, loc, skill: str) -> bool:
         click(page, o)
         page.wait_for_timeout(450)
         ok = any(choose.skill_row([h], skill) for h in selected_items(loc))
-        page.keyboard.press("Escape")
+        esc(page)
         return ok
     except Exception:  # noqa: BLE001
         return False

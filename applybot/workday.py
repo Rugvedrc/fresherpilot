@@ -378,7 +378,9 @@ def step(run, snap: dict, chooser_only: bool = False):
             run.settle(500)
             return None
     if is_workday(snap.get("host", "")) and not [f for f in snap["fields"] if f["label"].strip() and f["kind"] != "combo"] \
-            and any(re.match(r"^sign ?in$", b["text"].strip(), re.I) for b in snap["buttons"]) and getattr(run, "_wd_draw_waits", 0) < 6:
+            and any(re.match(r"^sign ?in$", b["text"].strip(), re.I) for b in snap["buttons"]) and getattr(run, "_wd_draw_waits", 0) < 6 \
+            and not any(re.match(r"^(apply|apply now|apply manually|continue application|autofill with resume|use my last application)$", b["text"].strip(), re.I)
+                        for b in snap["buttons"]):   # a JOB page (header "Sign In" + its own Apply) is not a sign-in page: no 25 s wait (Dec 5 Ensemble, Amadeus)
         run._wd_draw_waits = getattr(run, "_wd_draw_waits", 0) + 1   # a bare Workday landing page: the sign-in options draw a few seconds later
         run.log(f"workday: the sign-in options are not drawn yet, waiting ({run._wd_draw_waits}/6)")
         run.page.wait_for_timeout(2500)

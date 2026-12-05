@@ -78,7 +78,14 @@ def forms_for(value: str, place_aliases=None) -> list[str]:
     nobr = re.sub(r"\([^)]*\)", " ", full)
     add(nobr)
     if "," in full:
-        add(full.split(",")[0])
+        head = full.split(",")[0]
+        add(head)
+        try:   # the renamed form of the short one too: "Bangalore, Karnataka, India" -> "Bengaluru" (Dec 5 DataArt lists only "Bengaluru")
+            from .actions import value_variants
+            for x in value_variants(head):
+                add(x)
+        except Exception:  # noqa: BLE001
+            pass
     return out[:10]
 
 
@@ -91,6 +98,15 @@ class Pick:
 
 def _cover(form_tokens: list[str], row_tokens: set[str]) -> float:
     return (sum(1 for w in form_tokens if w in row_tokens) / len(form_tokens)) if form_tokens else 0.0
+
+
+def _lead_ok(row: str, form_words: set, full_words: set) -> bool:
+    """Words a row puts BEFORE the wanted words name a different thing ("Actuarial Science" is not "Science", Dec 5 Ensemble: the A-rows of a long
+    list were visible and the one holding "science" was taken); words AFTER them qualify it ("Python (Programming Language)", "Bengaluru,
+    Karnataka, India"). So leading words must themselves belong to the wanted value."""
+    rt = tokens(row)
+    k = next((i for i, w in enumerate(rt) if w in form_words), 0)
+    return set(rt[:k]) <= full_words
 
 
 def pick(rows: list[str], forms: list[str], allow_other: bool = False) -> Pick:
@@ -120,7 +136,7 @@ def pick(rows: list[str], forms: list[str], allow_other: bool = False) -> Pick:
         if not ft:
             continue
         hits = [r for r in rows if _cover(ft, rtok[r]) >= 0.999 and not OTHER_ROW.match(r)
-                and (not cut[i] or rtok[r] - set(ft) <= full_words)]
+                and (not cut[i] or rtok[r] - set(ft) <= full_words) and _lead_ok(r, set(ft), full_words)]
         if not hits:
             continue
         extra = {r: len(rtok[r] - set(ft)) for r in hits}
@@ -139,7 +155,11 @@ def pick(rows: list[str], forms: list[str], allow_other: bool = False) -> Pick:
 def same_choice(shown: str, picked: str) -> bool:
     """Read-back check: does the control show the row that was clicked? (chip text, button text or input value; extra words around it are fine)"""
     a, b = set(tokens(shown)), set(tokens(picked))
-    return bool(a and b and (b <= a or a <= b or len(a & b) / max(len(b), 1) >= 0.85))
+    if not (a and b):
+        return False
+    if b <= a:   # the control shows MORE words: fine only when they come after ("Python (Programming Language)"), never before
+        return _lead_ok(shown, b, b)   # ("Actuarial Science" is not "Science": Dec 5 Ensemble kept a wrong saved value through this check)
+    return a <= b or len(a & b) / max(len(b), 1) >= 0.85
 
 
 def queries_for(value: str, forms: list[str] | None = None, other: bool = True) -> list[str]:
@@ -181,7 +201,7 @@ def _num_option(x: float, n: str) -> bool:
     mp = re.search(r"(\d+(?:\.\d+)?)\s*\+|(\d+(?:\.\d+)?)\s*(?:or more|and above|or above)", n)
     if mp:
         return x >= float(mp.group(1) or mp.group(2))
-    return x == 0 and bool(re.search(r"\bfresher\b|\bno experience\b|^0$|\bnone\b", n))
+    return x == 0 and bool(re.search(r"\bfresher\b|\bno experience\b|^0$|\bnone\b|\bimmediate(ly)?\b|\bno notice\b", n))
 
 
 def match_option(value: str, options: list[str], allow_other: bool = False) -> str:

@@ -193,6 +193,8 @@ class H(BaseHTTPRequestHandler):
             self._send(iframe_pages(u.path))
         elif u.path.startswith("/g/"):
             self._send(page(gallery_js(u.path[3:], v), "Form - " + u.path[3:], q))
+        elif u.path.startswith("/lab/"):
+            self._send(lab_page(u.path[5:]))
         elif u.path == "/__result":
             self._send(json.dumps(RESULTS.get((q.get("site") or [""])[0], {})).encode(), "application/json")
         elif u.path == "/__reset":
@@ -209,6 +211,23 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             pass
         self._send(b"{}", "application/json")
+
+
+def lab_page(name: str) -> bytes:
+    """FORM LAB page (tests/mock_portals/lab.js + lab_spec.py): every kind of control, built from the field list."""
+    from . import lab_spec
+    pages = lab_spec.pages(colleges("alias"))
+    if name not in pages:
+        return b"no such lab page"
+    kit = (HERE / "lab.js").read_text(encoding="utf-8")
+    spec = json.dumps({k: v for k, v in pages[name].items() if k not in ("extra_expect",)}, default=list)
+    dep = lab_spec.DEP_JS.replace("%COUNTRIES%", json.dumps(list(lab_spec.DEP))).replace("%DEP%", json.dumps(lab_spec.DEP))
+    html = f"""<!doctype html><html><head><meta charset="utf-8"><title>Careers - {pages[name]['title']}</title></head>
+<body style="font-family:sans-serif;max-width:820px;margin:20px auto"><div id="app"><div role="progressbar" aria-busy="true">Loading...</div></div>
+<script>{kit}
+setTimeout(() => {{ try {{ buildPage({spec}); {dep} }} catch (e) {{ document.getElementById('app').textContent = 'JS error ' + e; }} }}, 400);
+</script></body></html>"""
+    return html.encode("utf-8")
 
 
 def start(port: int = 0) -> tuple[ThreadingHTTPServer, str]:
