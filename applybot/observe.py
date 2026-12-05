@@ -203,7 +203,7 @@ _ENRICH_JS = """e => {
 }"""
 
 
-def enrich(page, nodes: list[Node], limit: int = 120) -> None:
+def enrich(page, nodes: list[Node], limit: int = 300) -> None:   # Workday My Experience has >120 fields (Dec 5 Genpact: the education block at the bottom lost its questions)
     """For every fillable element: required / error text / read-only / input type (one small read per element; ~3-6 ms each)."""
     n = 0
     for nd in nodes:

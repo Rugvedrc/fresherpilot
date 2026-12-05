@@ -80,7 +80,7 @@ FACT RULES:
 - Facts only: never invent employers, schools, dates, numbers, links, IDs, certificates or legal answers. The job's own city/company are not facts about the candidate.
 - Choices must MEAN the fact (Bengaluru = Bangalore, B.E. = Bachelor of Engineering); a merely similar row is wrong (Kerala is not Karnataka). No row means it: a required field takes 'Other' if offered, else ask_owner; an optional one stays empty.
 - A field marked `profile answer: "..."` already has the vetted answer from the candidate's profile: use exactly it (only change its FORM to fit the field: date format, option wording). Dates for the future (start / availability) are never in the past: today + 14 days unless a profile answer says otherwise.
-- Defaults (never ask for these): current employer/title = most recent work entry, else "Fresher"; current salary = 1 (portals refuse 0), expected salary from FACTS; years of professional experience with a tool = 0 (if 0 is refused, 1); "how did you hear" = Company website / Job board; notice period / start date from FACTS; marketing opt-ins (newsletters, job alerts, SMS, talent community) = No; consents to privacy / terms / "information is true" = tick; diversity questions = the FACTS answers; self-ratings: confident (8/10 core stack Python/AI/ML/data/backend, 7/10 other resume skills).
+- Defaults (never ask for these): current employer/title = most recent work entry, else "Fresher"; current salary = 1 (portals refuse 0), expected salary from FACTS; years of professional experience with a tool = 0 (if 0 is refused, 1); "how did you hear" = Company website / Job board; notice period / start date from FACTS; marketing opt-ins (newsletters, job alerts, SMS, talent community) = No; open to on-site / hybrid / remote work, shifts, travel = Yes (he takes any work mode); preferred interview time / slot = a weekday at 11:00 (any time suits him); preferred interview mode = Online; consents to privacy / terms / "information is true" = tick; diversity questions = the FACTS answers; self-ratings: confident (8/10 core stack Python/AI/ML/data/backend, 7/10 other resume skills).
 - A required free-text question with no fact: 2-4 honest, specific sentences from his real projects and skills."""
 
 
@@ -115,6 +115,8 @@ class Agent:
         self.code_filled: set[str] = set()
         self.tier_used = 0
         self.asked: list[str] = []
+        self.forward_n = 0                         # Save / Next / Continue / Submit clicks so far (an error still shown after one is a real refusal)
+        self.fill_at: dict[str, int] = {}          # question -> forward_n when it was last filled
         self.filled: dict[str, tuple] = {}         # question -> (value asked, what the field showed after it): the same fill is not run again
         self.optional_failed: set[str] = set()   # questions of optional fields that failed once: never tried again
         self.vision_ok = bool(_nvidia_keys()) and os.environ.get("APPLYBOT_NO_VISION") != "1"
@@ -367,6 +369,11 @@ class Agent:
                     and not re.search(r"skill|technolog|tools?\b", label or nd.name or "", re.I):
                 # owner, Dec 5: "if you are stuck on a form field that is not compulsory, skip it"
                 r = {"ok": False, "detail": "optional field that already failed once: skipped (leave it empty and move on)"}
+            elif tool == "fill" and nd.value and self.filled.get(_q_key(label or nd.name)) == (value, nd.value) \
+                    and str(nd.extra.get("err") or "").strip() and self.forward_n > self.fill_at.get(_q_key(label or nd.name), 10 ** 6):
+                # the page refused THIS value even after Save / Next (Dec 5 Bosch: "Description contains a semicolon"): the same text again
+                # cannot work. Say what the page wants.
+                r = {"ok": False, "detail": f"the page refuses this value: {str(nd.extra.get('err'))[:120]} -- send a DIFFERENT value that fixes exactly that"}
             elif tool == "fill" and nd.value and self.filled.get(_q_key(label or nd.name)) == (value, nd.value):
                 # Dec 5 wd_other: the field already held 'Other - India' from this exact fill, the page's OLD error was still showing, and the
                 # same fill ran 4 times (~40 s each). The error refreshes when Save / Next is pressed.
@@ -380,6 +387,7 @@ class Agent:
                         now = observe.by_ref(observe.parse(observe.tree(page))).get(ref)
                         if now is not None and now.value:
                             self.filled[_q_key(label or nd.name)] = (value, now.value)
+                            self.fill_at[_q_key(label or nd.name)] = self.forward_n
                     except Exception:  # noqa: BLE001
                         pass
             elif tool == "check":
@@ -396,6 +404,8 @@ class Agent:
             elif tool == "click":
                 er = [(n.name or n.role)[:40] for n in observe.empty_required(self._look(page))] if tools.FINAL_RX.match(nd.name or "") else []
                 r = tools.click(run, ref, nd.name or nd.value or "", er)
+                if r.get("ok") and re.search(r"\b(save|next|continue|submit|apply|send|review)\b", nd.name or "", re.I):
+                    self.forward_n += 1
             elif tool == "upload":
                 r = tools.upload(run, ref, value)
             elif tool == "key":
