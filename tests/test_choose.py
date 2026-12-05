@@ -31,6 +31,13 @@ rows2 = [r for r in rows if "Aurangabad" not in r]
 p = c.pick(rows2, c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar"))
 check("never first of many", p.text, "")
 check("other when allowed", c.pick(rows2, c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar"), allow_other=True).text, "Other")
+# 3b. Dec 5 'virtual' mock: a virtualized list shows ~10 rows; ONE other-city row is visible -> the cut form ("Government Engineering College")
+#     must not take it (it names a DIFFERENT place where ours was dropped); a row with nothing extra still matches
+window = ["Government Engineering College, Ahmedabad", "College of Engineering, Pune", "Polytechnic, Surat"]
+check("cut form never takes another place", c.pick(window, c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar")).text, "")
+check("match_option same", c.match_option("Government Engineering College, Chhatrapati Sambhajinagar", window), "")
+check("cut form, bare row ok", c.pick(["Government Engineering College", "College of Engineering, Pune"], c.forms_for("Government Engineering College, Chhatrapati Sambhajinagar")).text, "Government Engineering College")
+check("bracket cut never takes another field", c.pick(["Bachelor of Engineering - Computer Science"], c.forms_for("Bachelor of Engineering (Information Technology)")).text, "")
 # 4. an ambiguous short answer with no fact behind it is ambiguous, not a guess
 c.FACTS[:] = []
 p = c.pick(rows, c.forms_for("Government Engineering College"))

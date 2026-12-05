@@ -103,8 +103,15 @@ def pick(rows: list[str], forms: list[str], allow_other: bool = False) -> Pick:
     if not rows:
         return Pick()
     rtok = {r: set(tokens(r)) for r in rows}
+    # A CUT form (its words are a strict part of an earlier form: "Government Engineering College" from "..., Chhatrapati Sambhajinagar",
+    # "Bachelor of Engineering" from "... (Information Technology)") dropped the words that told rows apart. Through a cut form a row may hold
+    # nothing beyond the full forms' words: "Government Engineering College, Ahmedabad" puts ANOTHER place where ours was dropped (Dec 5:
+    # a virtualized list showed that one row and it was taken). Full forms keep "extra words are fine" ("Python" -> "Python (Programming Language)").
+    ftoks = [set(tokens(f)) for f in forms]
+    cut = [any(ft < ftoks[j] for j in range(i)) for i, ft in enumerate(ftoks)]
+    full_words = set().union(*[ft for ft, c in zip(ftoks, cut) if not c]) if forms else set()
     tie = Pick()
-    for form in forms:
+    for i, form in enumerate(forms):
         nf = norm(form)
         exact = [r for r in rows if norm(r) == nf]
         if exact:
@@ -112,7 +119,8 @@ def pick(rows: list[str], forms: list[str], allow_other: bool = False) -> Pick:
         ft = tokens(form)
         if not ft:
             continue
-        hits = [r for r in rows if _cover(ft, rtok[r]) >= 0.999 and not OTHER_ROW.match(r)]
+        hits = [r for r in rows if _cover(ft, rtok[r]) >= 0.999 and not OTHER_ROW.match(r)
+                and (not cut[i] or rtok[r] - set(ft) <= full_words)]
         if not hits:
             continue
         extra = {r: len(rtok[r] - set(ft)) for r in hits}

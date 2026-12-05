@@ -361,6 +361,50 @@ def _scroll_list(page, opts: list, value: str) -> list:
     return last
 
 
+def _click_row(page, ref: str, row: str) -> bool:
+    """Click ONE row of an open list so the click lands on THAT row. Virtualized lists (react-window, Workday) recycle their row elements while
+    scrolling: the usual scroll-into-view before a click repainted the list and the mouse hit whatever row was then under it (Dec 5 'virtual'
+    mock: 'Ahmedabad' clicked, 'Trichy' chosen). So: bring the row fully inside its list by scrolling only the LIST, re-find it BY ITS TEXT,
+    check the element under the mouse is that row, then click without any further scrolling. False = the row could not be clicked safely."""
+    want = re.sub(r"\s+", " ", row).strip()
+    for _ in range(3):
+        try:
+            loc = page.locator(f"aria-ref={ref}")
+            state = loc.evaluate("""(e, want) => {
+                const t = (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (t !== want && !t.startsWith(want)) return 'text';
+                for (let x = e.parentElement, i = 0; x && i < 6; x = x.parentElement, i++) {
+                    if (x.scrollHeight > x.clientHeight + 4 && /(auto|scroll)/.test(getComputedStyle(x).overflowY)) {
+                        const a = e.getBoundingClientRect(), b = x.getBoundingClientRect();
+                        if (a.top >= b.top - 1 && a.bottom <= b.bottom + 1) break;
+                        x.scrollTop += (a.top + a.height / 2) - (b.top + b.height / 2);   // centre the row inside the list
+                        return 'moved';
+                    }
+                }
+                const r = e.getBoundingClientRect();
+                if (r.top < 0 || r.bottom > innerHeight) { e.scrollIntoView({block: 'center'}); return 'moved'; }
+                const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return (hit && (hit === e || e.contains(hit))) ? 'ready' : 'covered';
+            }""", want)
+        except Exception:  # noqa: BLE001
+            state = "gone"
+        if state == "ready":
+            try:
+                loc.click(timeout=3000, no_wait_after=True)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        if state == "covered":
+            return False
+        # moved / recycled / gone: wait for the repaint and find the row again by its text in the fresh tree
+        page.wait_for_timeout(300)
+        nodes = [n for n in _tree_options(page) if re.sub(r"\s+", " ", (n.name or n.value or "")).strip() == want]
+        if len(nodes) != 1:
+            return False
+        ref = nodes[0].ref
+    return False
+
+
 run_hint = ""   # the candidate's country, set by fill() for _search_term
 
 
@@ -426,7 +470,8 @@ def tree_pick(page, loc, ref: str, inf: dict, value: str) -> dict | None:
             if not row:
                 continue
             o = next(o for o in opts if (o.name or o.value) == row)
-            act.click(page, page.locator(f"aria-ref={o.ref}"))
+            if not _click_row(page, o.ref, row):
+                continue
             page.wait_for_timeout(400)
             got = _read_value(page, ref, inf)
             if not got or re.match(r"^(select|choose|please)", got, re.I):
@@ -438,7 +483,10 @@ def tree_pick(page, loc, ref: str, inf: dict, value: str) -> dict | None:
                 if nd and key and any(k.lower() in tv.lower() for k in key) and not _tree_options(page):
                     got = (nd.value or row)
             if got and not re.match(r"^(select|choose|please)", got, re.I):
-                return {"ok": True, "detail": f"chose {row[:60]!r}" + ("" if _shows(got, row) else f" (field shows {got[:40]!r})")}
+                if _shows(got, row) or choose.same_choice(got, row):
+                    return {"ok": True, "detail": f"chose {row[:60]!r}"}
+                # the field holds ANOTHER row than the one clicked (recycled list rows, a click that landed elsewhere): never "ok"
+                return {"ok": False, "detail": f"clicked {row[:60]!r} but the field shows {got[:60]!r}: the choice did not stick (fill again)"}
         except Exception:  # noqa: BLE001
             continue
     try:
