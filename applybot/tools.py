@@ -64,9 +64,29 @@ def _read_value(page, ref: str, inf: dict) -> str:
         chips = act.selected_items(loc)
         if chips:
             return "; ".join(chips)
+        # a listbox that holds its own rows (Google Forms): its value is the SELECTED row. Its inner text lists every row while it is open, so
+        # "w in h" passed for any choice (Dec 5 Knowledgesprint read-back: 'Choose Desktop Support Engineer ...').
+        sel = loc.evaluate("""e => { if (e.getAttribute('role') !== 'listbox' && e.tagName !== 'UL') return null;
+            const s = [...e.querySelectorAll('[role=option][aria-selected=true]')].map(o => (o.innerText || o.textContent || o.getAttribute('data-value') || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+            return s.length ? s.join('; ') : (e.querySelector('[role=option]') ? '' : null); }""", timeout=1500)
+        if sel is not None:
+            return sel
         return (loc.inner_text(timeout=1500) or "").strip()[:120]
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _clear_leftover(page, loc, value: str) -> None:
+    """After a failed pick, the search text WE typed stays in the box ("FastAPI" in a skills box: the model spent two turns on Backspace, and
+    some pages refuse a step while unpicked text sits in a list box). Clear it only when the box holds part of what we typed."""
+    try:
+        v = loc.evaluate("e => (e.tagName === 'INPUT' && e.type !== 'hidden') ? e.value : null", timeout=1000)
+        # only in a box that keeps its choices as chips: in a single-choice box the text may BE the current choice ("Pune")
+        if v and _norm(v) and _norm(v) in _norm(value) and act.selected_items(loc):
+            loc.fill("", timeout=2000)
+            _close_list(page, loc)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _norm(t: str) -> str:
@@ -242,11 +262,14 @@ def fill(run, ref: str, value: str, required: bool = False, label: str = "") -> 
             if pick:
                 page.wait_for_timeout(250)
                 got = _read_value(page, ref, inf)
+                if got and not _shows(got, pick):   # read back: the click went somewhere else (a draft's old choice is still shown)
+                    return {"ok": False, "detail": f"clicked {pick[:50]!r} but the field shows {got[:60]!r}: click the list, then click the option ref"}
                 return {"ok": True, "detail": f"chose the list's own row {pick[:60]!r}" + (f" (shows {got[:40]!r})" if got else "")
                         + (" (a stand-in row: Other)" if act.PICKED_FALLBACK or "other" in pick.lower() else "")}
             if tp:   # the tree picker saw rows, none means the value: report THOSE rows (the page's own wording)
                 return tp
             rows = [] if _late() else _options_offered(page, loc)
+            _clear_leftover(page, loc, value)
             return {"ok": False, "detail": f"could not choose {value[:50]!r}" + (f" ({why[:160]})" if why else "")
                     + (f"; rows offered when opened: {rows}" if rows else "; the list showed no rows (try typing fewer letters or click it and pick an option ref)")}
         if inf.get("wd") in ("dateSectionMonth-input", "dateSectionYear-input", "dateSectionDay-input") or (role == "spinbutton" and re.fullmatch(r"\s*\d{1,4}\s*", value)):
@@ -394,7 +417,12 @@ def _own_rows(loc, opts: list) -> list:
         return opts
     try:
         mine = loc.evaluate("""e => { if (e.getAttribute('aria-expanded') === 'false') return 'closed';
-            const id = e.getAttribute('aria-controls') || e.getAttribute('aria-owns'); if (!id) return null;
+            const vis = (o) => { const r = o.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+            const txt = (o) => (o.innerText || o.textContent || '').replace(/\\s+/g, ' ').trim();
+            const id = e.getAttribute('aria-controls') || e.getAttribute('aria-owns');
+            if (!id) {   // a listbox that holds its own rows (Google Forms): only those, never the chosen rows of the OTHER lists on the page
+                if (e.getAttribute('role') === 'listbox') { const own = [...e.querySelectorAll('[role=option]')].filter(vis).map(txt); if (own.length) return own; }
+                return null; }
             const l = e.ownerDocument.getElementById(id); if (!l) return null;
             return [...l.querySelectorAll('[role=option]')].map(o => (o.innerText || o.textContent || '').replace(/\\s+/g, ' ').trim()); }""", timeout=1500)
     except Exception:  # noqa: BLE001
@@ -663,7 +691,9 @@ def tree_pick(page, loc, ref: str, inf: dict, value: str) -> dict | None:
                 else:
                     page.keyboard.press("Delete")
                     page.keyboard.press("ArrowDown")   # many lists open on ArrowDown with nothing typed
-            elif not _tree_options(page):
+            elif not _own_rows(loc, _tree_options(page)):
+                # THIS control's list is not open (rows of OTHER lists do not count: Dec 5 Knowledgesprint Google Form, the closed lists
+                # "Careers" / "1-7 Days" / "Yes" show their chosen row as an option, the job list was never opened and the draft's wrong job stayed)
                 from . import observe
                 before = {n.ref for n in observe.parse(observe.tree(page)) if n.ref}
                 act.click(page, loc)

@@ -374,6 +374,18 @@ _r(r"^(highest )?(level of )?(education|qualification|degree)( level| completed|
    lambda p, f, t: "Bachelor's degree")
 _r(r"^(field of study|branch|specialization|specialisation|major|stream|discipline|area of study)( of study| name)?$|^(course|program|programme)( name| of study)?$|^degree (specialization|branch|field)|branch of (study|engineering)|^what (did you|are you) study|^subject$",
    _edu("field"))
+def _university(p: dict[str, Any], f: dict[str, Any], t: str) -> Any:
+    """The AFFILIATING university (education entry key `university`: an autonomous college still has one when a form asks). Entries without one give
+    the institution."""
+    u = _edu("university")(p, f, t)
+    if u or re.search(r"\bboard\b", t or str(f.get("label") or ""), re.I):   # a school's BOARD is not its name
+        return u
+    return _edu("institution")(p, f, t)
+
+
+# "Affiliated university", "University", "University name", "Name of the university" (no college / institute / school in the question)
+_r(r"affiliat|^(?!.*(college|institut|school))(.*\b)?(name of (the )?university|university( name)?)\s*\*?$",
+   _university)
 _r(r"(college|university|institute|institution|school) (name|attended)|^(college|university|institution|institute)( name)?$|name of (the )?(college|university|institute|institution)|where (did|do) you (study|graduate)|alma mater|^education (institution|institute)|^school$",
    _edu("institution"))
 _r(r"(year of|graduation|passing|passout|pass out|completion|degree completion|graduating|end) (year|date)|year of (passing|graduation|passout|completion)|when (did|will) you graduate|graduat(ed|ing|ion) in|batch( year)?$|^batch\b(?! size)|expected graduation|passing out",

@@ -321,6 +321,10 @@ def fill_known(run, snap: dict) -> str:
     acted = 0
     skip: set[str] = set()
     if handles(snap):
+        try:   # a wrong skill chip saved in the draft by an earlier run is removed before anything else (Genpact Dec 5)
+            run._prune_unsupported_skills()
+        except Exception:  # noqa: BLE001
+            pass
         for fn in (_fill_work, _fill_education):
             r = fn(run, snap)
             if r == "added":

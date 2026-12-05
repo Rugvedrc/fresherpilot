@@ -186,8 +186,21 @@ class Agent:
         empty_req = observe.empty_required(nodes)
         user = self._prompt(view, empty_req, snap, tier)
         t0 = time.time()
+        global NET_FAIL
+        NET_FAIL = False
         dec, model = self._decide(user, tier, nodes)
         dt = time.time() - t0
+        if not dec and NET_FAIL:
+            # no model could be REACHED: that is not a try on the page. Dec 5 Knowledgesprint: a one-minute internet drop climbed the whole tier
+            # ladder in 50 s and ended the run as "stuck after tries by every model" on a page no model had seen. Wait for the network instead.
+            self.last_sig = ""   # the next look must not count as a stall
+            t_off = time.time()
+            while not _online() and time.time() - t_off < 180:
+                time.sleep(5)
+            if not _online():
+                return "needs_you", "No internet connection for 3 minutes (the AI could not be reached): the form is left as it is in the open window"
+            run.log(f"agent: AI unreachable (connection error), waited {time.time() - t_off:.0f} s for the network, trying again")
+            return None
         if not dec:   # no answer: the next look sees the same page (a stall) and moves up one tier
             self.results.append(f"(the {self._tier_name(tier)} model gave no usable answer)")
             run.log(f"agent: no answer from tier {tier} ({dt:.0f} s)")
@@ -210,6 +223,7 @@ class Agent:
                          r"company|employer|organi[sz]ation|school|university|college|institution|field of study|area of study|branch|speciali[sz]ation|stream|major|job title|position title|"
                          r"linkedin|github|portfolio|website)", re.I)
 
+    _FORWARD = re.compile(r"\b(save|next|continue|submit|apply|send|review|proceed|finish)\b", re.I)
     _MONEY_Q = re.compile(r"salary|ctc|compensation|\bpay\b|amount|stipend|lpa|lakh|budget|income|package|expected|current", re.I)
 
     def _fact_ok(self, question: str, value: str) -> bool:
@@ -271,8 +285,15 @@ class Agent:
     def _option_ok(self, nd, nodes: list[observe.Node]) -> bool:
         """A list row clicked by hand: its text must pass the facts check for the question of the list it belongs to (the open control)."""
         try:
-            opener = next((i for i, n in enumerate(nodes) if n.role in ("combobox", "button") and "expanded" in n.attrs), None)
+            opener = next((i for i, n in enumerate(nodes) if n.role in ("combobox", "button", "listbox") and "expanded" in n.attrs), None)
+            if opener is None:   # no control says "expanded": the list the row sits in (form lab nested list: "Computer Science" slipped through)
+                p = nd.parent
+                while p >= 0 and nodes[p].role not in ("listbox", "combobox", "menu", "tree"):
+                    p = nodes[p].parent
+                opener = p if p >= 0 else None
             q = observe.question_of(nodes, opener) if opener is not None else ""
+            if opener is not None and not q:
+                q = f"{nodes[opener].name or ''} {nodes[opener].extra.get('q') or ''}".strip()
             return self._fact_ok(q, nd.name or nd.value or "") if q else True
         except Exception:  # noqa: BLE001
             return True
@@ -309,6 +330,7 @@ class Agent:
         url0 = page.url
         dialog0 = observe.dialog_open(nodes)
         cur_nodes = nodes
+        req_failed: list[str] = []   # required fields whose fill / check failed in THIS turn: no forward click after them
         for i, a in enumerate(acts):
             tool, ref, value = str(a.get("tool") or ""), str(a.get("ref") or "").strip().strip("[]"), str(a.get("value") or "")
             if tool == "done":
@@ -401,6 +423,11 @@ class Agent:
                 # a row picked by hand is an ANSWER: the same facts check as a typed one (form lab: "Computer Science" clicked for Area of study)
                 r = {"ok": False, "detail": f"'{(nd.name or '')[:40]}' does not match the candidate's facts for this question: choose the row that means the fact, "
                                             f"or use fill with the fact (the system opens sub-lists and searches)"}
+            elif tool == "click" and req_failed and self._FORWARD.search(nd.name or ""):
+                # Dec 5 Knowledgesprint: "APPLY FOR JOB" failed to change from a draft's "Java Developer" to the real job, and the SAME turn
+                # pressed Next: the page moved on with the wrong job chosen. A forward click waits until the model has seen the failure.
+                r = {"ok": False, "detail": f"not pressed: the required field(s) {req_failed[:3]} FAILED in this same turn. Look at the page: fix them "
+                                            f"(click the list, then click the option ref) or ask_owner; press '{(nd.name or '')[:20]}' only after that"}
             elif tool == "click":
                 er = [(n.name or n.role)[:40] for n in observe.empty_required(self._look(page))] if tools.FINAL_RX.match(nd.name or "") else []
                 r = tools.click(run, ref, nd.name or nd.value or "", er)
@@ -414,6 +441,9 @@ class Agent:
                 r = {"ok": False, "detail": f"unknown tool {tool!r}"}
             if r.get("final"):
                 return r["final"]
+            if tool in ("fill", "check") and not r.get("ok") and _required(nd, label) \
+                    and not re.search(r"skill|technolog|tools?\b", f"{label} {nd.name}", re.I):   # one skill the list lacks does not block the others
+                req_failed.append((label or nd.name or "")[:40])
             what = f'{tool} "{label[:50]}" [{ref}]' + (f" = {value[:50]!r}" if tool in ("fill",) else (f" {value[:10]}" if tool == "check" else ""))
             self.results.append(f"{what} -> {'OK' if r.get('ok') else 'FAILED'}: {r.get('detail', '')[:300]}")
             run.log(f"  {what[:110]} -> {'ok' if r.get('ok') else 'FAILED'} {r.get('detail', '')[:120]}")
@@ -556,8 +586,25 @@ def _text_call(system: str, user: str, strong: bool = False) -> tuple[dict | Non
                                             effort="medium" if strong else "low")
         return _first(json.loads(content).get("r")), model
     except Exception as exc:  # noqa: BLE001
+        global NET_FAIL
         print(f"   agent text call failed: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        if re.search(r"connect|network|getaddrinfo|resolve|unreachable", f"{type(exc).__name__} {exc}", re.I):
+            NET_FAIL = True
         return None, ""
+
+
+NET_FAIL = False   # the last decide failed because no model could be REACHED (laptop offline), not because the models had no answer
+
+
+def _online(timeout: float = 4.0) -> bool:
+    import socket
+    for host in ("api.groq.com", "integrate.api.nvidia.com"):
+        try:
+            socket.create_connection((host, 443), timeout=timeout).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def _nvidia_keys() -> list[str]:

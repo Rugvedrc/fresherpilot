@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from . import actions as act
-from . import brain, cloud, mail, plancache
+from . import brain, choose, cloud, mail, plancache
 from .answers import form_only, known_skill, match_option, resolve
 from .classify import APPLY_WORDS, CREATE_BTN, FINAL, NEXT, classify
 from .snap import locate, snapshot, state_key
@@ -352,12 +352,15 @@ class Run:
             if not re.search(r"skill", c["q"], re.I):
                 continue
             for item in c["items"]:
-                if item and not self._supported(item):
+                if item and not self._skill_chip_ok(item):
                     try:
                         box = self.page.locator("[data-automation-id=multiSelectContainer]").nth(c["ci"])
                         chip = box.locator("[data-automation-id=selectedItem]", has_text=item).first
                         btn = chip.locator("[data-automation-id*=DELETE], [data-automation-id*=delete], [aria-label*=Delete i], [aria-label*=Remove i], button, [role=button]").first
-                        act.click(self.page, btn)
+                        if btn.count():
+                            act.click(self.page, btn)
+                        elif not act.remove_items(box.locator("input").first, [item]):
+                            continue
                         self.log(f"removed the skill '{item[:30]}': the resume does not support it")
                         self.page.wait_for_timeout(400)
                     except Exception:  # noqa: BLE001
@@ -1340,6 +1343,22 @@ class Run:
         return None
 
     # ------------------------------------------------------------------ unknown page
+    def _skill_chip_ok(self, item: str) -> bool:
+        """A chip in a SKILLS box stays only when it IS one of the candidate's skills (exact, or the skill with a bracket note / generic extra words:
+        choose.skill_row). A row merely sharing words with a skill is wrong: "IBM Machine Learning for z/OS" is not Machine Learning (Genpact Dec 5)."""
+        if known_skill(self.profile, item):
+            return True
+        m = re.fullmatch(r"\s*([^()]+?)\s*\(([^()]{2,15})\)\s*", item)   # "Natural Language Processing (NLP)": the name or its short form is his
+        if m and (known_skill(self.profile, m.group(1)) or known_skill(self.profile, m.group(2))):
+            return True
+        sk = self.profile.get("skills")
+        mine = ([i for r in (sk.get("rows") or []) for i in r.get("items", [])] + list(sk.get("also_know") or [])) if isinstance(sk, dict) else []
+        from .workday import CORE_SKILLS
+        for s in mine + form_only(self.profile) + [x for x in CORE_SKILLS if self._supported(x)]:
+            if choose.skill_row([item], s):
+                return True
+        return False
+
     def _supported(self, label: str) -> bool:
         """A skill / technology box is ticked only when the resume (or work history) really mentions it: the acronym in brackets, else a
         distinctive word of the label. "None of the above" is never ticked."""

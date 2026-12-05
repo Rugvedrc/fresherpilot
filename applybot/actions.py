@@ -523,13 +523,22 @@ def set_workday_multiselect(page, loc, value: str, alts: list[str] | None = None
     one_fact = other_ok or choose.norm(value) in {choose.norm(f) for f in choose.FACTS} or choose.expand_to_fact(value) != value
     items = [x.strip() for x in re.split(r";" if one_fact else r"[;,]", value) if x.strip()]
     if not is_source and re.search(r"skill", q, re.I):   # a skills list: any row that IS the skill (choose.skill_row), never the strict one-row rule
-        added = sum(1 for sk in items[:15] if wd_add_skill(page, loc, sk) or _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False))
+        # no second try through _wd_add_one: its fact widening turned the skill "Machine Learning" into a profile job title holding those words
+        # and searched its words; one of those searches left "IBM Machine Learning for z/OS" in Genpact's box (Dec 5)
+        added = 0
+        for sk in items[:15]:
+            before = selected_items(loc)
+            ok = wd_add_skill(page, loc, sk)
+            _drop_strays(page, loc, before, lambda h, sk=sk: bool(choose.skill_row([h], sk)))
+            added += bool(ok)
         return added > 0
     if not is_source and len(items) > 1:
         added = 0
         for sk in items[:15]:
-            if _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False):
-                added += 1
+            before = selected_items(loc)
+            ok = _wd_add_one(page, loc, sk, [], fallbacks=False, allow_existing=False)
+            _drop_strays(page, loc, before, lambda h, sk=sk: any(choose.same_choice(h, f) or choose.pick([h], [f]).text for f in choose.forms_for(sk)))
+            added += bool(ok)
         return added > 0
     return _wd_add_one(page, loc, value, alts, fallbacks=is_source or not q, allow_existing=True, extra=_OTHER_ROWS[:3] if other_ok else None)
 
@@ -871,6 +880,36 @@ def clear_multiselect(page, loc) -> int:
             return n; }""") or 0)
     except Exception:  # noqa: BLE001
         return 0
+
+
+def remove_items(loc, texts: list[str]) -> int:
+    """Remove only the named items from a Workday search list (each chip's own delete button), keep the rest."""
+    try:
+        return int(loc.evaluate("""(e, want) => { const c = e.closest('[data-automation-id=multiSelectContainer]'); if (!c) return 0; let n = 0;
+            const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+            const sel = '[data-automation-id=DELETE_charm],[data-automation-id*=DELETE],[data-automation-id*=delete]';
+            [...c.querySelectorAll('[data-automation-id=selectedItem]')].forEach((x) => {
+                if (!want.includes(norm(x.innerText))) return;
+                const b = x.querySelector(sel) || (x.closest('li') && x.closest('li').querySelector(sel)) || (x.parentElement && x.parentElement.querySelector(sel));
+                if (b) { b.click(); n++; } });
+            return n; }""", [str(t) for t in texts]) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _drop_strays(page, loc, before: list[str], wanted) -> list[str]:
+    """After one item's attempt: every chip that was NOT there before and is not the wanted item came from a stray Enter / click: take it out
+    (a wrong skill must never stay in the draft). Returns the chips removed."""
+    try:
+        page.wait_for_timeout(200)
+        strays = [h for h in selected_items(loc) if h not in before and not wanted(h)]
+        if strays:
+            remove_items(loc, strays)
+            page.wait_for_timeout(300)
+            print(f"      removed a stray choice from the list: {strays}", flush=True)
+        return strays
+    except Exception:  # noqa: BLE001
+        return []
 
 
 LAST_FALLBACK = ""   # what the last fallback saw (control kind, how many rows, which searches), for the log
