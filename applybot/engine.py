@@ -81,7 +81,9 @@ class Run:
         from . import trace as _trace
         self.trace = _trace.Recorder(job.get("uid") or job.get("url", "job"), job)   # flight recorder: screen + belief + decisions per step
         # THE LOOP (agent.py, Dec 5 2026): one decider on the browser's own tree for every application page. APPLYBOT_LOOP=0 = the old layers.
-        self.loop = os.environ.get("APPLYBOT_LOOP", "0") == "1"   # default ON after the mock + live dry-run checks
+        # default ON since Dec 5 2026 (live: Experian, OpenAI, Amadeus submitted by the loop; the old layers got 1 of 16 on Dec 4).
+        # APPLYBOT_LOOP=0 brings the old layers back for one run.
+        self.loop = os.environ.get("APPLYBOT_LOOP", "1") != "0"
         if self.loop:
             from .agent import Agent
             self.agent = Agent(self)
